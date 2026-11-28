@@ -426,8 +426,8 @@ $('#stage').addEventListener('touchend', (e) => { if (tx == null) return; const 
 // ====== thumbnails, dates, scanning, upload ======
 let heicLib = null;
 async function heicToJpeg(blob, q) {
-  if (!heicLib) heicLib = new Promise((res, rej) => { if (window.heic2any) return res(window.heic2any); const sc = document.createElement('script'); sc.src = 'https://cdn.jsdelivr.net/npm/heic2any@0.0.4/dist/heic2any.min.js'; sc.onload = () => res(window.heic2any); sc.onerror = () => { heicLib = null; rej(new Error('heic lib')); }; document.head.append(sc); });
-  const f = await heicLib; const o = await f({ blob, toType: 'image/jpeg', quality: q || 0.85 }); return Array.isArray(o) ? o[0] : o;
+  if (!heicLib) heicLib = new Promise((res, rej) => { if (window.HeicTo) return res(window.HeicTo); const sc = document.createElement('script'); sc.src = 'https://cdn.jsdelivr.net/npm/heic-to@1.6.7/dist/iife/heic-to.js'; sc.onload = () => res(window.HeicTo); sc.onerror = () => { heicLib = null; rej(new Error('heic lib')); }; document.head.append(sc); });
+  const f = await heicLib; const o = await f({ blob, type: 'image/jpeg', quality: q || 0.85 }); return Array.isArray(o) ? o[0] : o;
 }
 async function putThumb(key, canvas) {
   const blob = await new Promise((r) => canvas.toBlob(r, 'image/jpeg', 0.78));
