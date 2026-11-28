@@ -295,6 +295,40 @@ function tile(k) {
   return t;
 }
 
+
+// ====== drag-select (mouse) ======
+(function () {
+  let sx, sy, box = null, mode = true, down = false, moved = false;
+  document.head.append(Object.assign(document.createElement('style'), { textContent: '.selecting{user-select:none;-webkit-user-select:none}' }));
+  document.addEventListener('mousedown', (e) => {
+    if (e.button !== 0 || !selecting || e.target.closest('button,#selbar,header,.lb')) return;
+    down = true; moved = false; sx = e.clientX; sy = e.clientY;
+    const t = e.target.closest('.tile'); mode = !(t && selected.has(t.dataset.k));
+  });
+  document.addEventListener('mousemove', (e) => {
+    if (!down) return;
+    if (!moved && Math.hypot(e.clientX - sx, e.clientY - sy) < 6) return;
+    moved = true; e.preventDefault();
+    if (!box) { box = document.createElement('div'); box.style.cssText = 'position:fixed;border:1px solid #4af;background:rgba(68,170,255,.2);z-index:50;pointer-events:none'; document.body.append(box); }
+    const x1 = Math.min(sx, e.clientX), y1 = Math.min(sy, e.clientY), x2 = Math.max(sx, e.clientX), y2 = Math.max(sy, e.clientY);
+    Object.assign(box.style, { left: x1 + 'px', top: y1 + 'px', width: x2 - x1 + 'px', height: y2 - y1 + 'px' });
+    document.querySelectorAll('.tile').forEach((t) => {
+      const r = t.getBoundingClientRect();
+      if (r.right < x1 || r.left > x2 || r.bottom < y1 || r.top > y2) return;
+      const k = t.dataset.k;
+      if (mode !== selected.has(k)) { if (mode) selected.add(k); else selected.delete(k); t.classList.toggle('sel', mode); }
+    });
+    updateSelBar();
+    const sc = document.scrollingElement;
+    if (e.clientY > innerHeight - 50) sc.scrollBy(0, 24); else if (e.clientY < 90) sc.scrollBy(0, -24);
+  });
+  document.addEventListener('mouseup', () => {
+    if (!down) return; down = false;
+    if (box) { box.remove(); box = null; }
+    if (moved) window.addEventListener('click', (ev) => { ev.stopPropagation(); ev.preventDefault(); }, { capture: true, once: true });
+  });
+})();
+
 function render() {
   observer.disconnect();
   const main = $('#main'); main.replaceChildren();
