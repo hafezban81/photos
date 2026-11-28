@@ -307,7 +307,7 @@ function render() {
   if (view.name === 'albums') return renderAlbums(main);
 
   const ks = visibleKeys();
-  const unscanned = files.size ? [...files.keys()].filter((k) => { const x = index.items[k]; return !x || (x.err && !x.th); }).length : 0;
+  const unscanned = files.size ? [...files.keys()].filter((k) => { const x = index.items[k]; return !x || (!x.th && (x.err || /\.hei[cf]$/i.test(k))); }).length : 0;
   setStatus(files.size.toLocaleString() + ' items' + (unscanned ? ' · ' + unscanned + ' not scanned yet' : ''));
 
   if (view.name === 'album') main.append(h('div', { class: 'sec' }, h('button', { class: 'ibtn', text: '← Albums', onclick: () => { view = { name: 'albums' }; render(); } }), h('button', { class: 'ibtn', text: 'Rename', onclick: renameAlbum }), h('button', { class: 'ibtn', text: 'Delete album', onclick: deleteAlbum })));
@@ -408,7 +408,7 @@ async function showLb() {
     const url = await signUrl(k); if (my !== lbTok) return;
     let el;
     if (VID_RE.test(k)) { el = h('video', { src: url, controls: '', playsinline: '', autoplay: '' }); }
-    else { el = h('img', { src: url, alt: '' }); el.addEventListener('error', () => { if (my === lbTok) stage.replaceChildren(h('div', { class: 'msg', text: "This browser can't show this file type. Use Download." })); }); }
+    else { let src = url; if (/\.hei[cf]$/i.test(k)) { try { const r = await fetch(url); src = URL.createObjectURL(await heicToJpeg(await r.blob(), 0.9)); } catch (e) { src = url; } if (my !== lbTok) return; } el = h('img', { src, alt: '' }); el.addEventListener('error', () => { if (my === lbTok) stage.replaceChildren(h('div', { class: 'msg', text: "This browser can't show this file type. Use Download." })); }); }
     stage.replaceChildren(el, h('button', { class: 'nav l', text: '‹', onclick: () => step(-1) }), h('button', { class: 'nav r', text: '›', onclick: () => step(1) }));
   } catch (e) { stage.replaceChildren(h('div', { class: 'msg', text: e.message })); }
 }
@@ -424,6 +424,11 @@ $('#stage').addEventListener('touchstart', (e) => { tx = e.touches[0].clientX; }
 $('#stage').addEventListener('touchend', (e) => { if (tx == null) return; const dx = e.changedTouches[0].clientX - tx; tx = null; if (Math.abs(dx) > 60) step(dx < 0 ? 1 : -1); });
 
 // ====== thumbnails, dates, scanning, upload ======
+let heicLib = null;
+async function heicToJpeg(blob, q) {
+  if (!heicLib) heicLib = new Promise((res, rej) => { if (window.heic2any) return res(window.heic2any); const sc = document.createElement('script'); sc.src = 'https://cdn.jsdelivr.net/npm/heic2any@0.0.4/dist/heic2any.min.js'; sc.onload = () => res(window.heic2any); sc.onerror = () => { heicLib = null; rej(new Error('heic lib')); }; document.head.append(sc); });
+  const f = await heicLib; const o = await f({ blob, toType: 'image/jpeg', quality: q || 0.85 }); return Array.isArray(o) ? o[0] : o;
+}
 async function putThumb(key, canvas) {
   const blob = await new Promise((r) => canvas.toBlob(r, 'image/jpeg', 0.78));
   if (!blob) throw new Error('thumb');
@@ -442,6 +447,7 @@ async function fromImageBlob(key, blob, meta) {
     if (d && !isNaN(+d) && new Date(+d).getFullYear() > 1990) meta.t = +d;
   } catch (e) {}
   if (blob.size > 80e6) return;
+  if (/\.hei[cf]$/i.test(key)) { try { blob = await heicToJpeg(blob, 0.8); } catch (e) { return; } }
   let bmp;
   try { bmp = await createImageBitmap(blob, { imageOrientation: 'from-image' }); } catch (e) { try { bmp = await createImageBitmap(blob); } catch (e2) { return; } }
   try { await putThumb(key, drawScaled(bmp, bmp.width, bmp.height)); meta.th = 1; } finally { bmp.close && bmp.close(); }
@@ -472,7 +478,7 @@ async function indexFile(k, blob) {
 let scanning = false, stopScan = false;
 async function scan() {
   if (scanning) return; scanning = true; stopScan = false; $('#menu').hidden = true;
-  const todo = [...files.keys()].filter((k) => { const x = index.items[k]; return !x || (x.err && !x.th); });
+  const todo = [...files.keys()].filter((k) => { const x = index.items[k]; return !x || (!x.th && (x.err || /\.hei[cf]$/i.test(k))); });
   if (!todo.length) { toast('Everything is already scanned'); scanning = false; return; }
   let done = 0, fail = 0, i = 0, sinceSave = 0;
   const upd = () => { setStatus('Scanning ' + done + ' / ' + todo.length + (fail ? ' · ' + fail + ' failed' : '') + '  (keep this page open)', done / todo.length); $('#status').append(h('button', { class: 'ibtn', text: 'Stop', onclick: () => (stopScan = true) })); };
