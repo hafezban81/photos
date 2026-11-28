@@ -391,7 +391,7 @@ function render() {
   if (view.name === 'albums') return renderAlbums(main);
 
   const ks = visibleKeys();
-  const unscanned = files.size ? [...files.keys()].filter((k) => { const x = index.items[k]; return !x || (!x.th && (x.err || /\.hei[cf]$/i.test(k))); }).length : 0;
+  const unscanned = files.size ? [...files.keys()].filter((k) => { const x = index.items[k]; return !x || (!x.th && (x.err || /\.(hei[cf]|mp4|mov|m4v|3gp)$/i.test(k))); }).length : 0;
   setStatus(files.size.toLocaleString() + ' items' + (unscanned ? ' · ' + unscanned + ' not scanned yet' : ''));
 
   if (view.name === 'album') main.append(h('div', { class: 'sec' }, h('button', { class: 'ibtn', text: '← Albums', onclick: () => { view = { name: 'albums' }; render(); } }), h('button', { class: 'ibtn', text: 'Rename', onclick: renameAlbum }), h('button', { class: 'ibtn', text: 'Delete album', onclick: deleteAlbum })));
@@ -568,7 +568,7 @@ async function indexFile(k, blob) {
 let scanning = false, stopScan = false;
 async function scan() {
   if (scanning) return; scanning = true; stopScan = false; $('#menu').hidden = true;
-  const todo = [...files.keys()].filter((k) => { const x = index.items[k]; return !x || (!x.th && (x.err || /\.hei[cf]$/i.test(k))); });
+  const todo = [...files.keys()].filter((k) => { const x = index.items[k]; return !x || (!x.th && (x.err || /\.(hei[cf]|mp4|mov|m4v|3gp)$/i.test(k))); });
   if (!todo.length) { toast('Everything is already scanned'); scanning = false; return; }
   let done = 0, fail = 0, i = 0, sinceSave = 0;
   const upd = () => { setStatus('Scanning ' + done + ' / ' + todo.length + (fail ? ' · ' + fail + ' failed' : '') + '  (keep this page open)', done / todo.length); $('#status').append(h('button', { class: 'ibtn', text: 'Stop', onclick: () => (stopScan = true) })); };
