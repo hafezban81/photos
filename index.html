@@ -85,6 +85,7 @@ main{padding:0 0 calc(90px + var(--safe-b))}
   <header>
     <div class="row">
       <h1 id="title">Photos</h1>
+      <select class="ibtn" id="sortSel" aria-label="Sort" style="max-width:104px"></select>
       <button class="ibtn" id="bSelect">Select</button>
       <button class="ibtn" id="bUpload">Upload</button>
       <button class="ibtn" id="bMenu" aria-label="More">⋯</button>
@@ -362,6 +363,22 @@ function tile(k) {
   document.addEventListener('contextmenu', (e) => { if (selecting) e.preventDefault(); });
 })();
 
+let sortMode = (() => { try { return localStorage.getItem('photos_sort') || 'new'; } catch (e) { return 'new'; } })();
+const SORTS = { new: 'Newest first', old: 'Oldest first', big: 'Largest first', small: 'Smallest first', name: 'Name A–Z' };
+function sorter(a, b) {
+  const x = index.items[a], y = index.items[b];
+  if (sortMode === 'old') return x.t - y.t;
+  if (sortMode === 'big') return (y.s || 0) - (x.s || 0);
+  if (sortMode === 'small') return (x.s || 0) - (y.s || 0);
+  if (sortMode === 'name') return a.split('/').pop().localeCompare(b.split('/').pop(), undefined, { numeric: true });
+  return y.t - x.t;
+}
+(function () {
+  const el = document.getElementById('sortSel'); if (!el) return;
+  for (const [v, l] of Object.entries(SORTS)) el.append(new Option(l, v));
+  el.value = sortMode;
+  el.addEventListener('change', () => { sortMode = el.value; try { localStorage.setItem('photos_sort', sortMode); } catch (e) {} render(); });
+})();
 function render() {
   observer.disconnect();
   const main = $('#main'); main.replaceChildren();
@@ -382,17 +399,23 @@ function render() {
   if (!ks.length) { main.append(h('div', { class: 'empty', text: view.name === 'photos' ? 'Nothing here yet. Use Upload, or Scan new photos from the ⋯ menu.' : 'Nothing here.' })); return; }
 
   const un = ks.filter((k) => !index.items[k]);
-  const ix = ks.filter((k) => index.items[k]).sort((a, b) => index.items[b].t - index.items[a].t);
+  const ix = ks.filter((k) => index.items[k]).sort(sorter);
 
   if (un.length) {
     main.append(h('div', { class: 'sec' }, 'Not scanned yet', h('small', { text: un.length + ' · ' }), h('button', { class: 'ibtn', text: 'Scan now', onclick: () => scan() })));
     const g = h('div', { class: 'grid' }); un.forEach((k) => { cur.push(k); g.append(tile(k)); }); main.append(g);
   }
   let lastDay = null, grid = null;
+  const byDate = sortMode === 'new' || sortMode === 'old';
   for (const k of ix) {
-    const dk = dayKey(index.items[k].t);
-    if (dk !== lastDay) { lastDay = dk; main.append(h('div', { class: 'sec', text: fmtDay(index.items[k].t) })); grid = h('div', { class: 'grid' }); main.append(grid); }
-    cur.push(k); grid.append(tile(k));
+    if (byDate) {
+      const dk = dayKey(index.items[k].t);
+      if (dk !== lastDay) { lastDay = dk; main.append(h('div', { class: 'sec', text: fmtDay(index.items[k].t) })); grid = h('div', { class: 'grid' }); main.append(grid); }
+    } else if (!grid) { main.append(h('div', { class: 'sec', text: SORTS[sortMode] })); grid = h('div', { class: 'grid' }); main.append(grid); }
+    cur.push(k);
+    const tl = tile(k);
+    if (sortMode === 'big' || sortMode === 'small') { const mb = (index.items[k].s || 0) / 1048576; tl.append(h('span', { text: mb >= 1 ? mb.toFixed(1) + ' MB' : Math.round(mb * 1024) + ' KB', style: 'position:absolute;right:3px;bottom:3px;background:rgba(0,0,0,.65);color:#fff;font-size:11px;padding:1px 4px;border-radius:4px;pointer-events:none' })); }
+    grid.append(tl);
   }
 }
 
