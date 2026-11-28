@@ -329,6 +329,39 @@ function tile(k) {
   });
 })();
 
+
+// ====== drag-select (touch: long-press, then slide) ======
+(function () {
+  let timer = null, active = false, anchor = -1, pa = 0, pb = 0, last = -1, mode = true, tiles = [], orig = new Map(), sx = 0, sy = 0, py = 0, px = 0, tick = null;
+  document.head.append(Object.assign(document.createElement('style'), { textContent: '.selecting .tile{-webkit-touch-callout:none;-webkit-user-select:none;user-select:none}' }));
+  const set = (t, v) => { const k = t.dataset.k; if (v) selected.add(k); else selected.delete(k); t.classList.toggle('sel', v); };
+  function apply(idx) {
+    const a = Math.min(anchor, idx), b = Math.max(anchor, idx), lo = Math.min(a, pa), hi = Math.max(b, pb);
+    for (let i = lo; i <= hi; i++) { const t = tiles[i]; if (!t) continue; const k = t.dataset.k; if (!orig.has(k)) orig.set(k, selected.has(k)); set(t, (i >= a && i <= b) ? mode : orig.get(k)); }
+    pa = a; pb = b; updateSelBar();
+  }
+  function pick() { const el = document.elementFromPoint(px, py); const t = el && el.closest && el.closest('.tile'); if (t) { const i = tiles.indexOf(t); if (i >= 0 && i !== last) { last = i; apply(i); } } }
+  function stop() { clearTimeout(timer); timer = null; if (tick) { clearInterval(tick); tick = null; } if (active) { active = false; const kill = (ev) => { ev.stopPropagation(); ev.preventDefault(); }; window.addEventListener('click', kill, { capture: true, once: true }); setTimeout(() => window.removeEventListener('click', kill, true), 500); } }
+  document.addEventListener('touchstart', (e) => {
+    stop(); if (!selecting || e.touches.length !== 1) return;
+    const t = e.target.closest && e.target.closest('.tile'); if (!t) return;
+    sx = px = e.touches[0].clientX; sy = py = e.touches[0].clientY;
+    timer = setTimeout(() => {
+      timer = null; tiles = [...document.querySelectorAll('.tile')]; anchor = last = pa = pb = tiles.indexOf(t); if (anchor < 0) return;
+      mode = !selected.has(t.dataset.k); orig = new Map(); active = true; apply(anchor);
+      if (navigator.vibrate) navigator.vibrate(15);
+      tick = setInterval(() => { if (py > innerHeight - 100) document.scrollingElement.scrollBy(0, 14); else if (py < 130) document.scrollingElement.scrollBy(0, -14); pick(); }, 16);
+    }, 350);
+  }, { passive: true });
+  document.addEventListener('touchmove', (e) => {
+    const p = e.touches[0]; px = p.clientX; py = p.clientY;
+    if (!active) { if (timer && Math.hypot(px - sx, py - sy) > 10) { clearTimeout(timer); timer = null; } return; }
+    e.preventDefault(); pick();
+  }, { passive: false });
+  document.addEventListener('touchend', stop); document.addEventListener('touchcancel', stop);
+  document.addEventListener('contextmenu', (e) => { if (selecting) e.preventDefault(); });
+})();
+
 function render() {
   observer.disconnect();
   const main = $('#main'); main.replaceChildren();
