@@ -280,7 +280,7 @@ const observer = new IntersectionObserver((entries) => {
 
 function visibleKeys() {
   const all = [...files.keys()], gone = (k) => !!state.trash[k];
-  if (view.name === 'hq') return all.filter((k) => k.startsWith('highquality/') && !gone(k));
+  if (view.name === 'hq') return all.filter((k) => k.startsWith('uploads/highquality/') && !gone(k));
   if (view.name === 'fav') return all.filter((k) => state.fav[k] && !gone(k));
   if (view.name === 'trash') return all.filter(gone);
   if (view.name === 'album') return (state.albums[view.album] || []).filter((k) => files.has(k) && !gone(k));
@@ -647,7 +647,7 @@ async function uploadFiles(list) {
     setStatus('Uploading ' + (n + 1) + ' / ' + arr.length + ': ' + file.name, n / arr.length);
     const d = new Date(file.lastModified || Date.now());
     const safe = file.name.replace(/[^\w.\- ()]+/g, '_');
-    let key = (sizeMode === 'orig' ? 'highquality/' : 'uploads/') + d.getFullYear() + '/' + String(d.getMonth() + 1).padStart(2, '0') + '/' + safe, c = 1;
+    let key = (sizeMode === 'orig' ? 'uploads/highquality/' : 'uploads/') + d.getFullYear() + '/' + String(d.getMonth() + 1).padStart(2, '0') + '/' + safe, c = 1;
     while (files.has(key)) key = key.replace(/(-\d+)?(\.[^.]*)?$/, '-' + c++ + '$2');
     try {
       const r = await fetch(await signUrl(key, 'PUT'), { method: 'PUT', body: file });
