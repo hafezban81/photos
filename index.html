@@ -90,7 +90,7 @@ main{padding:0 0 calc(90px + var(--safe-b))}
       <h1 id="title">Photos</h1>
       <select class="ibtn" id="sortSel" aria-label="Sort" style="max-width:104px"></select>
       <button class="ibtn" id="bSelect">Select</button>
-      <select class="ibtn" id="sizeSel" aria-label="Upload size" title="Resize photos before upload" style="max-width:92px"><option value="orig">Original</option><option value="med">Medium</option><option value="small">Small</option></select>
+      <select class="ibtn" id="sizeSel" aria-label="Upload size" title="Resize photos and videos before upload" style="max-width:92px"><option value="orig">Original</option><option value="med">Medium</option><option value="small">Small</option></select>
       <button class="ibtn" id="bUpload">Upload</button>
       <button class="ibtn" id="bMenu" aria-label="More">⋯</button>
     </div>
@@ -608,6 +608,30 @@ async function shrinkImage(file, cfg) {
     return out && out.size < file.size ? out : null;
   } finally { bmp.close && bmp.close(); }
 }
+let _mb = null;
+async function loadMediabunny() { return _mb || (_mb = import('https://cdn.jsdelivr.net/npm/mediabunny@1.46.0/dist/bundles/mediabunny.min.mjs')); }
+const VSIZES = { med: { short: 1080, br: 5e6 }, small: { short: 720, br: 2e6 } };
+async function shrinkVideo(file, mode, onp) {
+  const v = VSIZES[mode]; if (!v || file.size > 1.5e9) return null;
+  const M = await loadMediabunny();
+  const input = new M.Input({ formats: M.ALL_FORMATS, source: new M.BlobSource(file) });
+  try {
+    const vt = await input.getPrimaryVideoTrack(); if (!vt) return null;
+    const w = await vt.getDisplayWidth(), h = await vt.getDisplayHeight();
+    const sc = Math.min(1, v.short / Math.min(w, h));
+    const even = (x) => Math.max(2, Math.round(x / 2) * 2);
+    const vopt = { codec: 'avc', bitrate: v.br };
+    if (sc < 1) { vopt.width = even(w * sc); vopt.height = even(h * sc); vopt.fit = 'fill'; }
+    const output = new M.Output({ format: new M.Mp4OutputFormat(), target: new M.BufferTarget() });
+    const conv = await M.Conversion.init({ input, output, video: vopt });
+    if (!conv.isValid) return null;
+    if (onp) conv.onProgress = onp;
+    await conv.execute();
+    const buf = output.target.buffer;
+    if (!buf || buf.byteLength >= file.size) return null;
+    return new Blob([buf], { type: 'video/mp4' });
+  } finally { try { input.dispose && input.dispose(); } catch (e) {} }
+}
 async function uploadFiles(list) {
   const arr = [...list].filter((f) => isMedia(f.name)); if (!arr.length) return toast('No photos or videos selected');
   let n = 0, bad = 0;
@@ -617,6 +641,8 @@ async function uploadFiles(list) {
     if (cfg && IMG_RE.test(file0.name)) {
       try { const o = await exifr.parse(file0, { pick: ['DateTimeOriginal', 'CreateDate', 'DateTime'] }); const dd = o && (o.DateTimeOriginal || o.CreateDate || o.DateTime); if (dd && !isNaN(+dd) && new Date(+dd).getFullYear() > 1990) origT = +dd; } catch (e) {}
       try { const sm = await shrinkImage(file0, cfg); if (sm) file = new File([sm], file0.name.replace(/\.[^.]+$/, '') + '.jpg', { type: 'image/jpeg', lastModified: file0.lastModified }); } catch (e) {}
+    } else if (cfg && VID_RE.test(file0.name)) {
+      try { const sv = await shrinkVideo(file0, sizeMode, (p) => setStatus('Compressing video ' + Math.round(p * 100) + '% · ' + file0.name, p)); if (sv) file = new File([sv], file0.name.replace(/\.[^.]+$/, '') + '.mp4', { type: 'video/mp4', lastModified: file0.lastModified }); } catch (e) {}
     }
     setStatus('Uploading ' + (n + 1) + ' / ' + arr.length + ': ' + file.name, n / arr.length);
     const d = new Date(file.lastModified || Date.now());
@@ -640,7 +666,7 @@ async function uploadFiles(list) {
 // ====== buttons ======
 $('#bSelect').onclick = () => setSelecting(!selecting);
 $('#bUpload').onclick = () => $('#file').click();
-{ const ss = $('#sizeSel'); ss.value = sizeMode; ss.onchange = () => { sizeMode = ss.value; try { localStorage.setItem('photos_size', sizeMode); } catch (e) {} toast(sizeMode === 'orig' ? 'Uploads: original size' : sizeMode === 'med' ? 'Uploads: photos resized to 2048 px' : 'Uploads: photos resized to 1024 px'); }; }
+{ const ss = $('#sizeSel'); ss.value = sizeMode; ss.onchange = () => { sizeMode = ss.value; try { localStorage.setItem('photos_size', sizeMode); } catch (e) {} toast(sizeMode === 'orig' ? 'Uploads: original size' : sizeMode === 'med' ? 'Uploads: photos 2048 px, videos 1080p' : 'Uploads: photos 1024 px, videos 720p'); }; }
 $('#file').onchange = (e) => { uploadFiles(e.target.files); e.target.value = ''; };
 $('#bMenu').onclick = (e) => { e.stopPropagation(); $('#menu').hidden = !$('#menu').hidden; };
 document.addEventListener('click', () => ($('#menu').hidden = true));
