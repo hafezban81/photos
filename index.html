@@ -26,6 +26,7 @@ header{position:sticky;top:0;z-index:20;background:rgba(255,255,255,.92);backdro
 select.ibtn{color:var(--text);color-scheme:light}
 select.ibtn option{background:#fff;color:#1f2328}
 .ibtn{padding:7px 11px;border-radius:9px;background:var(--panel);border:1px solid var(--line);font-size:14px}
+.ibtn.danger{background:var(--danger);color:#fff;border-color:var(--danger)}
 .tabs{display:flex;gap:2px;margin-top:6px;overflow-x:auto}
 .tab{padding:9px 14px;color:var(--mute);border-bottom:2px solid transparent;white-space:nowrap}
 .tab.on{color:var(--text);border-color:var(--accent)}
@@ -57,6 +58,7 @@ main{padding:0 0 calc(90px + var(--safe-b))}
 .empty{padding:50px 20px;text-align:center;color:var(--mute)}
 #selbar{position:fixed;left:0;right:0;bottom:0;background:var(--panel);border-top:1px solid var(--line);padding:10px 10px calc(10px + var(--safe-b));display:flex;gap:8px;align-items:center;z-index:30;overflow-x:auto}
 #selbar .n{flex:1;white-space:nowrap;color:var(--mute)}
+#selbar .ibtn{white-space:nowrap;flex:none}
 #lb{--panel:#23262d;--line:#3a3f4a;--text:#e8eaed;--mute:#9aa0a6;--hover:#2d313a;color:var(--text);position:fixed;inset:0;background:#000;z-index:50;display:flex;flex-direction:column}
 #lb .top{display:flex;justify-content:space-between;padding:calc(8px + var(--safe-t)) 10px 8px;gap:8px}
 #stage{flex:1;display:grid;place-items:center;min-height:0;position:relative}
@@ -230,8 +232,17 @@ let cur = [];                          // keys in the order shown (for the viewe
 let selecting = false;
 let selAnchor = null;                 // key of the last normal click; shift-click selects from here
 const selected = new Set();
-let saveTimer;
-function saveState() { clearTimeout(saveTimer); saveTimer = setTimeout(() => saveJson('_index/state.json', state).catch((e) => toast(e.message)), 700); }
+let saveTimer, saveQ = Promise.resolve();
+function saveState() {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => { saveQ = saveQ.then(() => saveJson('_index/state.json', state)).catch((e) => toast(e.message)); }, 700);
+}
+async function saveIndexAndState() {
+  clearTimeout(saveTimer);
+  const job = saveQ.then(() => saveJson('_index/index.json', index)).then(() => saveJson('_index/state.json', state));
+  saveQ = job.catch(() => {});
+  await job;
+}
 
 function setStatus(text, pct) {
   const s = $('#status'); s.replaceChildren(h('span', { text }));
@@ -406,7 +417,7 @@ function render() {
   setStatus(files.size.toLocaleString() + ' items' + (unscanned ? ' · ' + unscanned + ' not scanned yet' : ''));
 
   if (view.name === 'album') main.append(h('div', { class: 'sec' }, h('button', { class: 'ibtn', text: '← Albums', onclick: () => { view = { name: 'albums' }; render(); } }), h('button', { class: 'ibtn', text: 'Rename', onclick: renameAlbum }), h('button', { class: 'ibtn', text: 'Delete album', onclick: deleteAlbum })));
-  if (view.name === 'trash') main.append(h('div', { class: 'empty', style: 'padding:14px 16px;text-align:left' }, 'Photos here are only hidden. To delete them permanently from storage, ask Claude.'));
+  if (view.name === 'trash') main.append(h('div', { class: 'empty', style: 'padding:14px 16px;text-align:left' }, 'Photos in Trash are hidden. Use Delete forever to remove them permanently.'));
   if (!ks.length) { main.append(h('div', { class: 'empty', text: view.name === 'photos' ? 'Nothing here yet. Use Upload, or Scan new photos from the ⋯ menu.' : view.name === 'hq' ? 'Nothing here yet. Choose Original in the size menu, then Upload.' : 'Nothing here.' })); return; }
 
   const un = ks.filter((k) => !index.items[k]);
@@ -474,13 +485,124 @@ function selectRange(k) {
 function updateSelBar() {
   const bar = $('#selbar'); bar.hidden = !selecting; if (!selecting) return;
   const inTrash = view.name === 'trash';
-  bar.replaceChildren(
+  const parts = [
     h('span', { class: 'n', text: selected.size + ' selected' }),
     h('button', { class: 'ibtn', text: 'Select all', onclick: () => { cur.forEach((k) => selected.add(k)); document.querySelectorAll('.tile').forEach((t) => t.classList.add('sel')); updateSelBar(); } }),
     inTrash ? null : h('button', { class: 'ibtn', text: '★', onclick: () => act('fav') }),
     inTrash ? null : h('button', { class: 'ibtn', text: 'Album', onclick: () => act('album') }),
-    h('button', { class: 'ibtn', text: inTrash ? 'Restore' : '🗑 Trash', onclick: () => act(inTrash ? 'restore' : 'trash') })
-  );
+    h('button', { class: 'ibtn', text: inTrash ? 'Restore' : '🗑 Trash', onclick: () => act(inTrash ? 'restore' : 'trash') }),
+    inTrash ? h('button', { class: 'ibtn danger', text: 'Delete forever', onclick: () => { if (!selected.size) return toast('Select some photos first'); deleteForever([...selected]); } }) : null,
+    inTrash ? h('button', { class: 'ibtn', text: 'Empty Trash', onclick: () => deleteForever([...files.keys()].filter((k) => state.trash[k])) }) : null,
+  ];
+  bar.replaceChildren(...parts.filter((n) => n != null));
+}
+const DELETE_BATCH = 500;
+function keysInTrash(keys) {
+  const out = [], seen = new Set();
+  for (const k of keys) {
+    if (!k || seen.has(k) || !state.trash[k]) continue;
+    seen.add(k); out.push(k);
+  }
+  return out;
+}
+function forgetDeleted(k) {
+  files.delete(k);
+  delete index.items[k];
+  delete state.trash[k];
+  delete state.fav[k];
+  for (const name of Object.keys(state.albums)) {
+    const list = state.albums[name];
+    if (!list) continue;
+    const next = list.filter((x) => x !== k);
+    if (next.length !== list.length) state.albums[name] = next;
+  }
+  selected.delete(k);
+  urlCache.delete('GET|' + k);
+  urlCache.delete('GET|' + THUMB(k));
+}
+let deleting = false;
+function askDelete(n) {
+  const text = 'Permanently delete ' + n + ' photos/videos? This cannot be undone.';
+  return new Promise((res) => {
+    const m = $('#modal');
+    let settled = false;
+    const done = (v) => { if (settled) return; settled = true; m.hidden = true; res(v); };
+    m.replaceChildren(h('div', { class: 'box' },
+      h('h3', { text }),
+      h('button', { class: 'ibtn danger', text: 'Delete forever', onclick: () => done(true) }),
+      h('button', { class: 'opt cancel', text: 'Cancel', onclick: () => done(false) })
+    ));
+    m.hidden = false;
+  });
+}
+async function deleteForever(keys) {
+  if (deleting) return;
+  const incoming = [...(keys || [])];
+  if (!incoming.length) return toast('Trash is empty');
+  const ks = keysInTrash(incoming);
+  if (!ks.length) return toast('Nothing in Trash to delete');
+  deleting = true;
+  let cancelled = false, saveError = '';
+  const okSet = new Set(), failSet = new Set();
+  try {
+    if (!(await askDelete(ks.length))) { cancelled = true; return; }
+    setSelecting(false);
+    const wanted = new Set(ks);
+    let queue = ks.slice(), stall = 0;
+    setStatus('Deleting 0 of ' + ks.length + '…', 0);
+    while (queue.length) {
+      const batch = queue.splice(0, DELETE_BATCH);
+      let res;
+      try { res = await api('/delete', { method: 'POST', body: JSON.stringify({ keys: batch }) }); }
+      catch (e) {
+        batch.forEach((k) => failSet.add(k));
+        queue.forEach((k) => failSet.add(k));
+        queue = [];
+        break;
+      }
+      const before = okSet.size + failSet.size;
+      for (const r of res.results || []) {
+        if (!r || !wanted.has(r.key) || okSet.has(r.key) || failSet.has(r.key)) continue;
+        (r.ok ? okSet : failSet).add(r.key);
+      }
+      const unfinished = [];
+      const seen = new Set();
+      for (const k of (res.remaining || []).concat(batch)) {
+        if (!wanted.has(k) || okSet.has(k) || failSet.has(k) || seen.has(k)) continue;
+        seen.add(k); unfinished.push(k);
+      }
+      const doneN = okSet.size + failSet.size;
+      setStatus('Deleting ' + doneN + ' of ' + ks.length + '…', doneN / ks.length);
+      if (doneN === before) {
+        stall++;
+        if (stall >= 3) {
+          unfinished.forEach((k) => failSet.add(k));
+          queue.forEach((k) => failSet.add(k));
+          queue = [];
+          break;
+        }
+      } else stall = 0;
+      queue = unfinished.concat(queue.filter((k) => !seen.has(k)));
+    }
+    if (okSet.size) {
+      okSet.forEach(forgetDeleted);
+      try { await saveIndexAndState(); }
+      catch (e) { saveError = e.message; }
+    }
+  } finally {
+    deleting = false;
+    if (cancelled) return;
+    const okN = okSet.size, failN = failSet.size;
+    setSelecting(false);
+    render();
+    let msg = '';
+    if (okN && failN) msg = 'Deleted ' + okN + '. ' + failN + ' could not be deleted.';
+    else if (failN) msg = failN + ' could not be deleted.';
+    else if (okN) msg = 'Permanently deleted ' + okN;
+    if (saveError) msg = (msg ? msg + ' ' : '') + saveError;
+    if (failN) setStatus(failN + ' could not be deleted.');
+    if (msg) toast(msg);
+  }
 }
 async function act(what) {
   const ks = [...selected]; if (!ks.length) return toast('Select some photos first');
