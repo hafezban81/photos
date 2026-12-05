@@ -228,6 +228,7 @@ let state = { trash: {}, fav: {}, albums: {} };
 let view = { name: 'photos', album: null };
 let cur = [];                          // keys in the order shown (for the viewer)
 let selecting = false;
+let selAnchor = null;                 // key of the last normal click; shift-click selects from here
 const selected = new Set();
 let saveTimer;
 function saveState() { clearTimeout(saveTimer); saveTimer = setTimeout(() => saveJson('_index/state.json', state).catch((e) => toast(e.message)), 700); }
@@ -299,8 +300,8 @@ function tile(k) {
   } else t.append(h('div', { class: 'ph', text: (VID_RE.test(k) ? '🎬 ' : '🖼 ') + k.split('/').pop() }));
   if (VID_RE.test(k)) t.append(h('span', { class: 'vid', text: '▶' }));
   if (state.fav[k]) t.append(h('span', { class: 'fav', text: '★' }));
-  t.append(h('span', { class: 'chk', text: '✓', onclick: (e) => { e.stopPropagation(); if (!selecting) setSelecting(true); toggleSel(k, t); } }));
-  t.addEventListener('click', () => { if (selecting) toggleSel(k, t); else openLb(cur.indexOf(k)); });
+  t.append(h('span', { class: 'chk', text: '✓', onclick: (e) => { e.stopPropagation(); onTileClick(e, k, t, true); } }));
+  t.addEventListener('click', (e) => onTileClick(e, k, t, false));
   return t;
 }
 
@@ -309,8 +310,10 @@ function tile(k) {
 (function () {
   let sx, sy, box = null, mode = true, down = false, moved = false;
   document.head.append(Object.assign(document.createElement('style'), { textContent: '.selecting{user-select:none;-webkit-user-select:none}' }));
+  document.addEventListener('selectstart', (e) => { if (e.shiftKey && e.target.closest && e.target.closest('#main .tile')) e.preventDefault(); });
   document.addEventListener('mousedown', (e) => {
-    if (e.button !== 0 || !selecting || e.target.closest('button,#selbar,header,.lb')) return;
+    if (e.shiftKey && e.button === 0 && e.target.closest && e.target.closest('#main .tile')) e.preventDefault();
+    if (e.button !== 0 || !selecting || e.shiftKey || e.target.closest('button,#selbar,header,.lb')) return;
     down = true; moved = false; sx = e.clientX; sy = e.clientY;
     const t = e.target.closest('.tile'); mode = !(t && selected.has(t.dataset.k));
   });
@@ -453,8 +456,21 @@ function deleteAlbum() {
 }
 
 // ====== selection ======
-function setSelecting(on) { selecting = on; if (!on) selected.clear(); $('#main').classList.toggle('selecting', on); $('#bSelect').textContent = on ? 'Done' : 'Select'; document.querySelectorAll('.tile.sel').forEach((t) => !on && t.classList.remove('sel')); updateSelBar(); }
-function toggleSel(k, el) { if (selected.has(k)) selected.delete(k); else selected.add(k); el.classList.toggle('sel', selected.has(k)); updateSelBar(); }
+function setSelecting(on) { selecting = on; if (!on) { selected.clear(); selAnchor = null; } $('#main').classList.toggle('selecting', on); $('#bSelect').textContent = on ? 'Done' : 'Select'; document.querySelectorAll('.tile.sel').forEach((t) => !on && t.classList.remove('sel')); updateSelBar(); }
+function toggleSel(k, el) { if (selected.has(k)) selected.delete(k); else selected.add(k); el.classList.toggle('sel', selected.has(k)); selAnchor = k; updateSelBar(); }
+function onTileClick(e, k, el, chk) {
+  if (e.shiftKey) { e.preventDefault(); selectRange(k); return; }
+  if (chk && !selecting) setSelecting(true);
+  if (chk || selecting) toggleSel(k, el); else openLb(cur.indexOf(k));
+}
+function selectRange(k) {
+  if (!selecting) setSelecting(true);
+  const a = selAnchor == null ? -1 : cur.indexOf(selAnchor), b = cur.indexOf(k);
+  if (a < 0 || b < 0) { selected.add(k); selAnchor = k; }
+  else for (let i = Math.min(a, b), n = Math.max(a, b); i <= n; i++) selected.add(cur[i]);
+  document.querySelectorAll('#main .tile').forEach((t) => t.classList.toggle('sel', selected.has(t.dataset.k)));
+  updateSelBar();
+}
 function updateSelBar() {
   const bar = $('#selbar'); bar.hidden = !selecting; if (!selecting) return;
   const inTrash = view.name === 'trash';
