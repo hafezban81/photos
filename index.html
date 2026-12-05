@@ -211,16 +211,23 @@ async function flushSign() {
   } catch (e) { batch.forEach((b) => b.reject(e)); }
 }
 
-async function loadJson(key, fallback) {
+// strict: a missing file (404) is fine, but a network or server error returns null
+// so a cached library is never saved back over newer B2 data.
+async function loadJson(key, fallback, strict) {
   try {
     const r = await fetch(await signUrl(key));
-    if (!r.ok) return fallback;
+    if (!r.ok) return (strict && r.status !== 404) ? null : fallback;
     return { ...fallback, ...(await r.json()) };
-  } catch (e) { return fallback; }
+  } catch (e) { return strict ? null : fallback; }
 }
-async function saveJson(key, obj) {
+async function saveJson(key, obj, epoch) {
+  if (!(await whenWritable())) throw new Error('Could not load the latest library');
+  if (epoch != null && epoch !== saveEpoch) return;
+  if (key === '_index/index.json') obj = index;
+  else if (key === '_index/state.json') obj = state;
   const r = await fetch(await signUrl(key, 'PUT'), { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(obj) });
   if (!r.ok) throw new Error('Could not save (' + r.status + '). Check the bucket CORS rule.');
+  if (key === '_index/index.json' || key === '_index/state.json') persistCache();
 }
 
 // ====== state ======
@@ -232,10 +239,14 @@ let cur = [];                          // keys in the order shown (for the viewe
 let selecting = false;
 let selAnchor = null;                 // key of the last normal click; shift-click selects from here
 const selected = new Set();
-let saveTimer, saveQ = Promise.resolve();
+let saveTimer, saveQ = Promise.resolve(), saveEpoch = 0;
 function saveState() {
   clearTimeout(saveTimer);
-  saveTimer = setTimeout(() => { saveQ = saveQ.then(() => saveJson('_index/state.json', state)).catch((e) => toast(e.message)); }, 700);
+  const epoch = saveEpoch;
+  saveTimer = setTimeout(() => {
+    if (epoch !== saveEpoch) return;
+    saveQ = saveQ.then(() => saveJson('_index/state.json', state, epoch)).catch((e) => toast(e.message));
+  }, 700);
 }
 async function saveIndexAndState() {
   clearTimeout(saveTimer);
@@ -264,23 +275,214 @@ $('#lf').addEventListener('submit', async (e) => {
 function logout() { store.del('photos_token'); token = null; $('#app').hidden = true; $('#lb').hidden = true; $('#login').hidden = false; }
 
 // ====== loading ======
-async function listAll() {
-  const out = []; let tok = null;
-  do {
-    const r = await api('/list' + (tok ? '?token=' + encodeURIComponent(tok) : ''));
-    out.push(...r.items); tok = r.next; setStatus('Loading list… ' + out.length);
-  } while (tok);
+// Writes wait until index.json and state.json have been read from B2. Until then the
+// screen can show the IndexedDB copy, but that copy must never be saved back.
+let listing = false, deferPaint = false, startGen = 0;
+let jsonGate = Promise.resolve(), releaseJson = () => {}, jsonBlocked = false, baseReady = false;
+let pendingIndex = null, pendingState = null;
+const dropped = new Set(); // deleted forever this session; a stale list must not bring them back
+const added = new Set();   // uploaded this session; keep them if the in-flight list started too early
+
+function armWritable() {
+  jsonBlocked = false; baseReady = false; pendingIndex = null; pendingState = null;
+  let release;
+  const p = new Promise((r) => { release = r; });
+  const prev = releaseJson;
+  jsonGate = p; releaseJson = release; prev();
+  return release;
+}
+function prepState(st) {
+  const s = st && typeof st === 'object' && !Array.isArray(st) ? st : { trash: {}, fav: {}, albums: {} };
+  s.trash ||= {}; s.fav ||= {}; s.albums ||= {};
+  return s;
+}
+function ensureBase() {
+  if (baseReady) return true;
+  if (!pendingIndex || !pendingState) return false;
+  index = pendingIndex; state = pendingState; baseReady = true;
+  return true;
+}
+async function whenWritable() {
+  for (;;) {
+    const p = jsonGate;
+    await p;
+    if (p !== jsonGate) continue;
+    if (jsonBlocked || !ensureBase()) { toast('Could not load the latest library, so changes were not saved. Try Refresh.'); return false; }
+    return true;
+  }
+}
+function uiBusy() {
+  return selecting || !$('#lb').hidden || scanning || deleting || !$('#modal').hidden;
+}
+function renderQuiet() {
+  if (uiBusy()) { deferPaint = true; return; }
+  const sc = document.scrollingElement || document.documentElement;
+  const y = sc.scrollTop;
+  render();
+  sc.scrollTop = y;
+  requestAnimationFrame(() => { sc.scrollTop = y; });
+}
+function flushDeferred() {
+  if (!deferPaint || uiBusy()) return;
+  renderQuiet();
+}
+
+let cacheDb;
+function openCache() {
+  if (cacheDb) return cacheDb;
+  cacheDb = new Promise((resolve, reject) => {
+    const req = indexedDB.open('photos-cache', 1);
+    req.onupgradeneeded = () => { if (!req.result.objectStoreNames.contains('kv')) req.result.createObjectStore('kv'); };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  }).catch((e) => { cacheDb = null; throw e; });
+  return cacheDb;
+}
+function idbStore(mode, run) {
+  return openCache().then((db) => new Promise((resolve, reject) => {
+    const tx = db.transaction('kv', mode);
+    const out = run(tx.objectStore('kv'));
+    tx.oncomplete = () => resolve(out.result);
+    tx.onerror = () => reject(tx.error || out.error);
+    tx.onabort = () => reject(tx.error || new Error('aborted'));
+  }));
+}
+function validLibrary(rec) {
+  if (!rec || rec.v !== 1 || !Array.isArray(rec.files)) return false;
+  const items = rec.index && rec.index.items;
+  if (!items || typeof items !== 'object' || Array.isArray(items)) return false;
+  if (!rec.state || typeof rec.state !== 'object' || Array.isArray(rec.state)) return false;
+  for (let i = 0; i < rec.files.length; i++) {
+    const f = rec.files[i];
+    if (!f || typeof f.k !== 'string' || typeof f.s !== 'number' || !isFinite(f.s) || !isMedia(f.k)) return false;
+    if (f.k.startsWith('_thumbs/') || f.k.startsWith('_index/')) return false;
+  }
+  return true;
+}
+async function readCache() {
+  try {
+    const rec = await idbStore('readonly', (s) => s.get('library'));
+    return validLibrary(rec) ? rec : null;
+  } catch (e) { return null; }
+}
+function packFiles() {
+  const arr = [];
+  for (const f of files.values()) {
+    if (!f || typeof f.k !== 'string' || !isMedia(f.k) || f.k.startsWith('_thumbs/') || f.k.startsWith('_index/')) continue;
+    const s = typeof f.s === 'number' && isFinite(f.s) ? f.s : (Number(f.s) || 0);
+    arr.push({ k: f.k, s, m: f.m });
+  }
+  return arr;
+}
+let cacheWrite = Promise.resolve();
+function persistCache() {
+  let snap = {
+    v: 1,
+    files: packFiles(),
+    index: (baseReady || !pendingIndex) ? index : pendingIndex,
+    state: (baseReady || !pendingState) ? state : pendingState,
+  };
+  try { snap = structuredClone(snap); } catch (e) {}
+  cacheWrite = cacheWrite.then(() => idbStore('readwrite', (s) => s.put(snap, 'library'))).catch(() => {});
+  return cacheWrite;
+}
+function adoptCache(rec) {
+  files = new Map(rec.files.map((f) => [f.k, { k: f.k, s: f.s, m: f.m }]));
+  index = rec.index; state = prepState(rec.state);
+}
+// Keep local uploads and drop forever-deletes even if this list was started before them.
+function takeList(list) {
+  const next = new Map();
+  for (const f of list) {
+    if (!f || typeof f.k !== 'string' || f.k.startsWith('_thumbs/') || f.k.startsWith('_index/') || !isMedia(f.k)) continue;
+    if (dropped.has(f.k)) {
+      if (!added.has(f.k)) continue;
+      dropped.delete(f.k);
+    }
+    next.set(f.k, f);
+    added.delete(f.k);
+  }
+  for (const k of added) {
+    if (dropped.has(k)) continue;
+    const f = files.get(k);
+    if (f && !next.has(k)) next.set(k, f);
+  }
+  files = next;
+}
+async function listAll(gen, progress) {
+  const out = [];
+  let tok = null, startAfter = null, jumped = false;
+  for (;;) {
+    if (gen !== startGen) return out;
+    let q = '';
+    if (tok) q = '?token=' + encodeURIComponent(tok);
+    else if (startAfter) q = '?start_after=' + encodeURIComponent(startAfter);
+    const r = await api('/list' + q);
+    if (gen !== startGen) return out;
+    let items = r.items || [];
+    tok = r.next || null;
+    startAfter = null;
+    // '_' sorts after 'Z' and before 'a'. '/' is the byte before '0', so
+    // start_after=_thumbs0 skips the whole _thumbs/ prefix. Keys that are not
+    // under that prefix sort either before it or after _thumbs0; keep them
+    // from this page so the jump cannot drop one, then page on with tokens.
+    if (!jumped) {
+      let thumb = false; const kept = [];
+      for (const f of items) {
+        if (f && typeof f.k === 'string' && f.k.startsWith('_thumbs/')) thumb = true;
+        else kept.push(f);
+      }
+      if (thumb) { items = kept; tok = null; startAfter = '_thumbs0'; jumped = true; }
+    }
+    out.push(...items);
+    if (progress && gen === startGen) setStatus('Loading list… ' + out.length);
+    if (!tok && !startAfter) break;
+  }
   return out;
 }
 async function start() {
+  if (deleting || scanning) { toast('Wait until the current operation finishes'); return; }
+  const gen = ++startGen;
+  saveEpoch++; clearTimeout(saveTimer);
+  const release = armWritable();
   $('#login').hidden = true; $('#app').hidden = false;
-  setStatus('Loading…');
+  listing = true;
+  let showed = false, opened = false;
   try {
-    const [list, idx, st] = await Promise.all([listAll(), loadJson('_index/index.json', { v: 1, items: {} }), loadJson('_index/state.json', { trash: {}, fav: {}, albums: {} })]);
-    files = new Map(list.filter((f) => !f.k.startsWith('_thumbs/') && !f.k.startsWith('_index/') && isMedia(f.k)).map((f) => [f.k, f]));
-    index = idx; state = st; state.trash ||= {}; state.fav ||= {}; state.albums ||= {};
-    render();
-  } catch (e) { setStatus('Error: ' + e.message); }
+    const cached = await readCache();
+    if (gen !== startGen) return;
+    if (cached) { adoptCache(cached); showed = true; render(); }
+    else setStatus('Loading…');
+    const listP = listAll(gen, !showed).then((list) => ({ list })).catch((e) => ({ e }));
+    const idxP = loadJson('_index/index.json', { v: 1, items: {} }, true);
+    const stP = loadJson('_index/state.json', { trash: {}, fav: {}, albums: {} }, true);
+    let idx = await idxP, st = await stP;
+    if (gen !== startGen) return;
+    if (!idx || !st) {
+      if (showed) jsonBlocked = true;
+      else { idx = idx || { v: 1, items: {} }; st = st || { trash: {}, fav: {}, albums: {} }; }
+    }
+    if (!jsonBlocked) { pendingIndex = idx; pendingState = prepState(st); }
+    opened = true; release();
+    const got = await listP;
+    if (gen !== startGen) return;
+    listing = false;
+    if (got.e) {
+      if (showed) renderQuiet();
+      setStatus('Error: ' + got.e.message);
+      return;
+    }
+    takeList(got.list);
+    await persistCache();
+    if (gen !== startGen) return;
+    renderQuiet();
+    if (jsonBlocked) setStatus('Could not load the latest library. Try Refresh before changing anything.');
+  } catch (e) {
+    if (gen !== startGen) return;
+    listing = false;
+    if (!opened) { jsonBlocked = true; release(); }
+    setStatus('Error: ' + e.message);
+  }
 }
 
 // ====== rendering ======
@@ -402,6 +604,8 @@ function sorter(a, b) {
   el.addEventListener('change', () => { sortMode = el.value; try { localStorage.setItem('photos_sort', sortMode); } catch (e) {} render(); });
 })();
 function render() {
+  ensureBase();
+  deferPaint = false;
   observer.disconnect();
   const main = $('#main'); main.replaceChildren();
   document.querySelectorAll('.tab').forEach((b) => b.classList.toggle('on', b.dataset.v === (view.name === 'album' ? 'albums' : view.name)));
@@ -414,7 +618,8 @@ function render() {
 
   const ks = visibleKeys();
   const unscanned = files.size ? [...files.keys()].filter((k) => { const x = index.items[k]; return !x || (!x.th && (x.err || /\.(hei[cf]|mp4|mov|m4v|3gp)$/i.test(k))); }).length : 0;
-  setStatus(files.size.toLocaleString() + ' items' + (unscanned ? ' · ' + unscanned + ' not scanned yet' : ''));
+  if (listing) setStatus('Updating…');
+  else setStatus(files.size.toLocaleString() + ' items' + (unscanned ? ' · ' + unscanned + ' not scanned yet' : ''));
 
   if (view.name === 'album') main.append(h('div', { class: 'sec' }, h('button', { class: 'ibtn', text: '← Albums', onclick: () => { view = { name: 'albums' }; render(); } }), h('button', { class: 'ibtn', text: 'Rename', onclick: renameAlbum }), h('button', { class: 'ibtn', text: 'Delete album', onclick: deleteAlbum })));
   if (view.name === 'trash') main.append(h('div', { class: 'empty', style: 'padding:14px 16px;text-align:left' }, 'Photos in Trash are hidden. Use Delete forever to remove them permanently.'));
@@ -442,9 +647,10 @@ function render() {
 }
 
 function renderAlbums(main) {
-  setStatus('');
+  if (listing) setStatus('Updating…');
+  else setStatus('');
   const names = Object.keys(state.albums);
-  main.append(h('div', { class: 'sec' }, h('button', { class: 'ibtn', text: '＋ New album', onclick: () => { const n = (prompt('Album name') || '').trim(); if (n && !state.albums[n]) { state.albums[n] = []; saveState(); render(); } } })));
+  main.append(h('div', { class: 'sec' }, h('button', { class: 'ibtn', text: '＋ New album', onclick: async () => { const n = (prompt('Album name') || '').trim(); if (!n) return; if (!(await whenWritable())) return; if (!state.albums[n]) { state.albums[n] = []; saveState(); render(); } } })));
   if (!names.length) { main.append(h('div', { class: 'empty', text: 'No albums yet. Select photos and choose "Album".' })); return; }
   const wrap = h('div', { class: 'albums' });
   for (const n of names) {
@@ -456,18 +662,22 @@ function renderAlbums(main) {
   }
   main.append(wrap);
 }
-function renameAlbum() {
+async function renameAlbum() {
   const n = (prompt('New name', view.album) || '').trim();
-  if (!n || n === view.album || state.albums[n]) return;
+  if (!n || n === view.album) return;
+  if (!(await whenWritable())) return;
+  if (state.albums[n] || !state.albums[view.album]) return;
   state.albums[n] = state.albums[view.album]; delete state.albums[view.album]; view.album = n; saveState(); render();
 }
-function deleteAlbum() {
+async function deleteAlbum() {
   if (!confirm('Delete the album "' + view.album + '"? The photos stay in your library.')) return;
+  if (!(await whenWritable())) return;
+  if (!state.albums[view.album]) { view = { name: 'albums' }; render(); return; }
   delete state.albums[view.album]; view = { name: 'albums' }; saveState(); render();
 }
 
 // ====== selection ======
-function setSelecting(on) { selecting = on; if (!on) { selected.clear(); selAnchor = null; } $('#main').classList.toggle('selecting', on); $('#bSelect').textContent = on ? 'Done' : 'Select'; document.querySelectorAll('.tile.sel').forEach((t) => !on && t.classList.remove('sel')); updateSelBar(); }
+function setSelecting(on) { selecting = on; if (!on) { selected.clear(); selAnchor = null; } $('#main').classList.toggle('selecting', on); $('#bSelect').textContent = on ? 'Done' : 'Select'; document.querySelectorAll('.tile.sel').forEach((t) => !on && t.classList.remove('sel')); updateSelBar(); if (!on) flushDeferred(); }
 function toggleSel(k, el) { if (selected.has(k)) selected.delete(k); else selected.add(k); el.classList.toggle('sel', selected.has(k)); selAnchor = k; updateSelBar(); }
 function onTileClick(e, k, el, chk) {
   if (e.shiftKey) { e.preventDefault(); selectRange(k); return; }
@@ -492,7 +702,7 @@ function updateSelBar() {
     inTrash ? null : h('button', { class: 'ibtn', text: 'Album', onclick: () => act('album') }),
     h('button', { class: 'ibtn', text: inTrash ? 'Restore' : '🗑 Trash', onclick: () => act(inTrash ? 'restore' : 'trash') }),
     inTrash ? h('button', { class: 'ibtn danger', text: 'Delete forever', onclick: () => { if (!selected.size) return toast('Select some photos first'); deleteForever([...selected]); } }) : null,
-    inTrash ? h('button', { class: 'ibtn', text: 'Empty Trash', onclick: () => deleteForever([...files.keys()].filter((k) => state.trash[k])) }) : null,
+    inTrash ? h('button', { class: 'ibtn', text: 'Empty Trash', onclick: () => deleteForever('all') }) : null,
   ];
   bar.replaceChildren(...parts.filter((n) => n != null));
 }
@@ -506,6 +716,7 @@ function keysInTrash(keys) {
   return out;
 }
 function forgetDeleted(k) {
+  dropped.add(k); added.delete(k);
   files.delete(k);
   delete index.items[k];
   delete state.trash[k];
@@ -521,12 +732,37 @@ function forgetDeleted(k) {
   urlCache.delete('GET|' + THUMB(k));
 }
 let deleting = false;
+let screenLock = null, wakeGen = 0;
+async function holdWake() {
+  const gen = wakeGen;
+  try {
+    if (!navigator.wakeLock || document.visibilityState !== 'visible') return;
+    const lock = await navigator.wakeLock.request('screen');
+    if (gen !== wakeGen) { try { await lock.release(); } catch (e) {} return; }
+    const prev = screenLock;
+    screenLock = lock;
+    if (prev && prev !== lock) { try { await prev.release(); } catch (e) {} }
+  } catch (e) {}
+}
+async function dropWake() {
+  wakeGen++;
+  const lock = screenLock; screenLock = null;
+  try { if (lock) await lock.release(); } catch (e) {}
+}
+function whenShown() {
+  if (!document.hidden) return Promise.resolve();
+  return new Promise((resolve) => {
+    const go = () => { if (document.hidden) return; document.removeEventListener('visibilitychange', go); resolve(); };
+    document.addEventListener('visibilitychange', go);
+    if (!document.hidden) go();
+  });
+}
 function askDelete(n) {
   const text = 'Permanently delete ' + n + ' photos/videos? This cannot be undone.';
   return new Promise((res) => {
     const m = $('#modal');
     let settled = false;
-    const done = (v) => { if (settled) return; settled = true; m.hidden = true; res(v); };
+    const done = (v) => { if (settled) return; settled = true; m.hidden = true; res(v); flushDeferred(); };
     m.replaceChildren(h('div', { class: 'box' },
       h('h3', { text }),
       h('button', { class: 'ibtn danger', text: 'Delete forever', onclick: () => done(true) }),
@@ -537,33 +773,45 @@ function askDelete(n) {
 }
 async function deleteForever(keys) {
   if (deleting) return;
-  const incoming = [...(keys || [])];
+  if (!(await whenWritable())) return;
+  const incoming = keys === 'all' ? [...files.keys()].filter((k) => state.trash[k]) : [...(keys || [])];
   if (!incoming.length) return toast('Trash is empty');
   const ks = keysInTrash(incoming);
   if (!ks.length) return toast('Nothing in Trash to delete');
   deleting = true;
-  let cancelled = false, saveError = '';
+  let cancelled = false, saveError = '', relock = null;
   const okSet = new Set(), failSet = new Set();
   try {
     if (!(await askDelete(ks.length))) { cancelled = true; return; }
     setSelecting(false);
+    // Only results[].ok === true leave Trash. Save after every batch so a phone
+    // that sleeps or is killed keeps that progress; everything else stays in Trash.
+    // The wake lock keeps the screen on, and hiding the page does not stop the loop.
+    relock = () => { if (document.visibilityState === 'visible') holdWake(); };
+    document.addEventListener('visibilitychange', relock);
+    await holdWake();
     const wanted = new Set(ks);
-    let queue = ks.slice(), stall = 0;
+    let queue = ks.slice(), stall = 0, strikes = 0;
     setStatus('Deleting 0 of ' + ks.length + '…', 0);
     while (queue.length) {
+      if (document.hidden) { await whenShown(); await holdWake(); }
       const batch = queue.splice(0, DELETE_BATCH);
       let res;
       try { res = await api('/delete', { method: 'POST', body: JSON.stringify({ keys: batch }) }); }
       catch (e) {
-        batch.forEach((k) => failSet.add(k));
-        queue.forEach((k) => failSet.add(k));
-        queue = [];
-        break;
+        queue = batch.concat(queue);
+        if (document.hidden) { strikes = 0; await whenShown(); await holdWake(); continue; }
+        if (e && e.message === 'Session expired') break;
+        if (++strikes >= 3) break;
+        continue;
       }
+      strikes = 0;
       const before = okSet.size + failSet.size;
+      const justOk = [];
       for (const r of res.results || []) {
         if (!r || !wanted.has(r.key) || okSet.has(r.key) || failSet.has(r.key)) continue;
-        (r.ok ? okSet : failSet).add(r.key);
+        if (r.ok === true) { okSet.add(r.key); justOk.push(r.key); }
+        else failSet.add(r.key);
       }
       const unfinished = [];
       const seen = new Set();
@@ -571,44 +819,41 @@ async function deleteForever(keys) {
         if (!wanted.has(k) || okSet.has(k) || failSet.has(k) || seen.has(k)) continue;
         seen.add(k); unfinished.push(k);
       }
+      if (justOk.length) {
+        justOk.forEach(forgetDeleted);
+        try { await saveIndexAndState(); await persistCache(); }
+        catch (e) { saveError = e.message; break; }
+      }
       const doneN = okSet.size + failSet.size;
       setStatus('Deleting ' + doneN + ' of ' + ks.length + '…', doneN / ks.length);
       if (doneN === before) {
         stall++;
-        if (stall >= 3) {
-          unfinished.forEach((k) => failSet.add(k));
-          queue.forEach((k) => failSet.add(k));
-          queue = [];
-          break;
-        }
+        if (stall >= 3) break;
       } else stall = 0;
       queue = unfinished.concat(queue.filter((k) => !seen.has(k)));
     }
-    if (okSet.size) {
-      okSet.forEach(forgetDeleted);
-      try { await saveIndexAndState(); }
-      catch (e) { saveError = e.message; }
-    }
   } finally {
+    if (relock) document.removeEventListener('visibilitychange', relock);
+    await dropWake();
     deleting = false;
-    if (cancelled) return;
-    const okN = okSet.size, failN = failSet.size;
+    if (cancelled) { flushDeferred(); return; }
+    const okN = okSet.size, left = ks.length - okN;
     setSelecting(false);
     render();
-    let msg = '';
-    if (okN && failN) msg = 'Deleted ' + okN + '. ' + failN + ' could not be deleted.';
-    else if (failN) msg = failN + ' could not be deleted.';
-    else if (okN) msg = 'Permanently deleted ' + okN;
-    if (saveError) msg = (msg ? msg + ' ' : '') + saveError;
-    if (failN) setStatus(failN + ' could not be deleted.');
-    if (msg) toast(msg);
+    let msg = 'Deleted ' + okN + ' of ' + ks.length + '.';
+    if (left > 0) msg += ' ' + left + ' still in Trash, press again to retry.';
+    if (saveError) msg += ' ' + saveError;
+    if (left > 0) setStatus(left + ' still in Trash.');
+    toast(msg);
   }
 }
 async function act(what) {
   const ks = [...selected]; if (!ks.length) return toast('Select some photos first');
+  const favOn = !ks.every((k) => state.fav[k]);
+  if (!(await whenWritable())) return;
   if (what === 'trash') ks.forEach((k) => (state.trash[k] = Date.now()));
   else if (what === 'restore') ks.forEach((k) => delete state.trash[k]);
-  else if (what === 'fav') { const allFav = ks.every((k) => state.fav[k]); ks.forEach((k) => (allFav ? delete state.fav[k] : (state.fav[k] = 1))); }
+  else if (what === 'fav') ks.forEach((k) => (favOn ? (state.fav[k] = 1) : delete state.fav[k]));
   else if (what === 'album') { if (!(await addToAlbum(ks))) return; }
   saveState(); setSelecting(false); render();
   toast(what === 'trash' ? ks.length + ' moved to Trash' : what === 'restore' ? ks.length + ' restored' : 'Done');
@@ -616,11 +861,12 @@ async function act(what) {
 function choose(title, opts) {
   return new Promise((res) => {
     const m = $('#modal');
-    m.replaceChildren(h('div', { class: 'box' }, h('h3', { text: title }), ...opts.map((o) => h('button', { class: 'opt', text: o.label, onclick: () => { m.hidden = true; res(o.value); } })), h('button', { class: 'opt cancel', text: 'Cancel', onclick: () => { m.hidden = true; res(null); } })));
+    m.replaceChildren(h('div', { class: 'box' }, h('h3', { text: title }), ...opts.map((o) => h('button', { class: 'opt', text: o.label, onclick: () => { m.hidden = true; res(o.value); flushDeferred(); } })), h('button', { class: 'opt cancel', text: 'Cancel', onclick: () => { m.hidden = true; res(null); flushDeferred(); } })));
     m.hidden = false;
   });
 }
 async function addToAlbum(keys) {
+  if (!(await whenWritable())) return false;
   const v = await choose('Add to album', [...Object.keys(state.albums).map((n) => ({ label: n, value: n })), { label: '＋ New album…', value: '__new' }]);
   if (v == null) return false;
   let name = v; if (v === '__new') { name = (prompt('Album name') || '').trim(); if (!name) return false; }
@@ -631,7 +877,7 @@ async function addToAlbum(keys) {
 // ====== viewer ======
 let lbIdx = -1, lbTok = 0;
 function openLb(i) { if (i < 0) return; lbIdx = i; $('#lb').hidden = false; showLb(); }
-function closeLb() { $('#lb').hidden = true; $('#stage').replaceChildren(); lbIdx = -1; }
+function closeLb() { $('#lb').hidden = true; $('#stage').replaceChildren(); lbIdx = -1; flushDeferred(); }
 async function showLb() {
   const k = cur[lbIdx], my = ++lbTok; if (!k) return closeLb();
   const f = files.get(k), m = index.items[k];
@@ -650,9 +896,21 @@ async function showLb() {
 }
 function step(d) { const n = lbIdx + d; if (n >= 0 && n < cur.length) { lbIdx = n; showLb(); } }
 $('#lbClose').onclick = closeLb;
-$('#lbFav').onclick = () => { const k = cur[lbIdx]; if (state.fav[k]) delete state.fav[k]; else state.fav[k] = 1; saveState(); showLb(); };
-$('#lbTrash').onclick = () => { const k = cur[lbIdx]; if (state.trash[k]) { delete state.trash[k]; toast('Restored'); } else { state.trash[k] = Date.now(); toast('Moved to Trash'); } saveState(); closeLb(); render(); };
-$('#lbAlbum').onclick = async () => { const k = cur[lbIdx]; if (await addToAlbum([k])) { saveState(); } };
+$('#lbFav').onclick = async () => {
+  const k = cur[lbIdx]; if (!k) return;
+  const favOn = !state.fav[k];
+  if (!(await whenWritable())) return;
+  if (favOn) state.fav[k] = 1; else delete state.fav[k];
+  saveState(); showLb();
+};
+$('#lbTrash').onclick = async () => {
+  const k = cur[lbIdx]; if (!k) return;
+  const restore = !!state.trash[k];
+  if (!(await whenWritable())) return;
+  if (restore) { delete state.trash[k]; toast('Restored'); } else { state.trash[k] = Date.now(); toast('Moved to Trash'); }
+  saveState(); closeLb(); render();
+};
+$('#lbAlbum').onclick = async () => { const k = cur[lbIdx]; if (!k) return; if (await addToAlbum([k])) saveState(); };
 $('#lbDl').onclick = async () => { try { location.href = await signUrl(cur[lbIdx], 'GET', true); } catch (e) { toast(e.message); } };
 document.addEventListener('keydown', (e) => { if ($('#lb').hidden) return; if (e.key === 'Escape') closeLb(); if (e.key === 'ArrowLeft') step(-1); if (e.key === 'ArrowRight') step(1); });
 let tx = null;
@@ -702,7 +960,8 @@ async function fromVideo(key, meta) {
   });
 }
 async function indexFile(k, blob) {
-  const f = files.get(k), meta = { t: null, s: f.s, v: VID_RE.test(k) ? 1 : 0, th: 0 };
+  const f = files.get(k); if (!f) return;
+  const meta = { t: null, s: f.s, v: VID_RE.test(k) ? 1 : 0, th: 0 };
   if (IMG_RE.test(k)) {
     if (!blob) { if (f.s > 80e6) { index.items[k] = { ...meta, t: dateFromName(k) || Date.parse(f.m) }; return; } const r = await fetch(await signUrl(k)); if (!r.ok) throw new Error('download ' + r.status); blob = await r.blob(); }
     await fromImageBlob(k, blob, meta);
@@ -713,7 +972,9 @@ async function indexFile(k, blob) {
 
 let scanning = false, stopScan = false;
 async function scan() {
-  if (scanning) return; scanning = true; stopScan = false; $('#menu').hidden = true;
+  if (scanning) return;
+  if (!(await whenWritable())) return;
+  scanning = true; stopScan = false; $('#menu').hidden = true;
   const todo = [...files.keys()].filter((k) => { const x = index.items[k]; return !x || (!x.th && (x.err || /\.(hei[cf]|mp4|mov|m4v|3gp)$/i.test(k))); });
   if (!todo.length) { toast('Everything is already scanned'); scanning = false; return; }
   let done = 0, fail = 0, i = 0, sinceSave = 0;
@@ -722,7 +983,7 @@ async function scan() {
   const worker = async () => {
     while (!stopScan && i < todo.length) {
       const k = todo[i++];
-      try { await indexFile(k); } catch (e) { fail++; index.items[k] = { t: dateFromName(k) || Date.parse(files.get(k).m) || Date.now(), s: files.get(k).s, v: VID_RE.test(k) ? 1 : 0, th: 0, err: 1 }; }
+      try { await indexFile(k); } catch (e) { fail++; const f = files.get(k); index.items[k] = { t: dateFromName(k) || Date.parse(f && f.m) || Date.now(), s: f ? f.s : 0, v: VID_RE.test(k) ? 1 : 0, th: 0, err: 1 }; }
       done++; sinceSave++; upd();
       if (sinceSave >= 40) { sinceSave = 0; saveJson('_index/index.json', index).catch(() => {}); }
     }
@@ -774,6 +1035,7 @@ async function shrinkVideo(file, mode, onp) {
 }
 async function uploadFiles(list) {
   const arr = [...list].filter((f) => isMedia(f.name)); if (!arr.length) return toast('No photos or videos selected');
+  if (!(await whenWritable())) return;
   let n = 0, bad = 0;
   for (const file0 of arr) {
     let file = file0, origT = null;
@@ -793,6 +1055,7 @@ async function uploadFiles(list) {
       const r = await fetch(await signUrl(key, 'PUT'), { method: 'PUT', body: file });
       if (!r.ok) throw new Error('upload ' + r.status);
       files.set(key, { k: key, s: file.size, m: new Date().toISOString() });
+      added.add(key); dropped.delete(key);
       try { await indexFile(key, IMG_RE.test(key) ? file : null); } catch (e) { index.items[key] = { t: dateFromName(key) || file.lastModified || Date.now(), s: file.size, v: VID_RE.test(key) ? 1 : 0, th: 0 }; }
       if (index.items[key].t === Date.parse(files.get(key).m) && file.lastModified && !dateFromName(key)) index.items[key].t = file.lastModified;
       if (origT) index.items[key].t = origT;
