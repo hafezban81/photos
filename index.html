@@ -7,6 +7,7 @@
 <link rel="apple-touch-icon" href="apple-touch-icon.png?v=1">
 <meta name="apple-mobile-web-app-title" content="PhotosApp">
 <title>Photos</title>
+<!-- site-ver 2026-12-12.1: Trash/favourites/albums save by merging with the latest server copy -->
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='22' fill='%231a73e8'/%3E%3Ccircle cx='50' cy='50' r='22' fill='none' stroke='white' stroke-width='9'/%3E%3C/svg%3E">
 <style>
 :root{--bg:#f6f7f9;--panel:#ffffff;--line:#dde1e7;--text:#1f2328;--mute:#5f6772;--accent:#1a73e8;--danger:#d93025;--tile:#e9ecf1;--hover:#eef0f4;--safe-b:env(safe-area-inset-bottom,0px);--safe-t:env(safe-area-inset-top,0px)}
@@ -137,6 +138,7 @@ main{padding:0 0 calc(90px + var(--safe-b))}
 // ====== settings ======
 // Address of your Cloudflare Worker (see README). Change if you move the Worker to a different address.
 const API = 'https://photos-api.hafezban.workers.dev';
+const SITE_VER = '2026-12-12.1';
 
 const IMG_RE = /\.(jpe?g|png|gif|webp|heic|heif|avif|bmp|tiff?)$/i;
 const VID_RE = /\.(mp4|mov|m4v|webm|3gp|avi|mkv)$/i;
@@ -213,21 +215,21 @@ async function flushSign() {
 
 // strict: a missing file (404) is fine, but a network or server error returns null
 // so a cached library is never saved back over newer B2 data.
-async function loadJson(key, fallback, strict) {
+async function loadJson(key, fallback, strict, fresh) {
   try {
-    const r = await fetch(await signUrl(key));
+    const r = await fetch(await signUrl(key), fresh ? { cache: 'no-store' } : undefined);
     if (!r.ok) return (strict && r.status !== 404) ? null : fallback;
     return { ...fallback, ...(await r.json()) };
   } catch (e) { return strict ? null : fallback; }
 }
 async function saveJson(key, obj, epoch) {
+  if (key === '_index/state.json') return saveMergedState(epoch);
   if (!(await whenWritable())) throw new Error('Could not load the latest library');
   if (epoch != null && epoch !== saveEpoch) return;
   if (key === '_index/index.json') obj = index;
-  else if (key === '_index/state.json') obj = state;
   const r = await fetch(await signUrl(key, 'PUT'), { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(obj) });
   if (!r.ok) throw new Error('Could not save (' + r.status + '). Check the bucket CORS rule.');
-  if (key === '_index/index.json' || key === '_index/state.json') persistCache();
+  if (key === '_index/index.json') persistCache();
 }
 
 // ====== state ======
@@ -258,6 +260,107 @@ async function saveIndexAndState() {
 function setStatus(text, pct) {
   const s = $('#status'); s.replaceChildren(h('span', { text }));
   if (pct != null) s.append(h('div', { class: 'bar' }, h('i', { style: 'width:' + Math.round(pct * 100) + '%' })));
+}
+
+
+// ====== state merge (site-ver 2026-12-12.1) ======
+// Every change this tab makes to state.json is recorded as an operation.
+// Before saving, the latest state.json is read from the server and only these
+// operations are applied on top, so changes made elsewhere (other tabs, the
+// cleanup scripts) are kept instead of being overwritten by this tab's old copy.
+let pendingOps = [];
+let stateSaving = false;
+function noteOp(op) { pendingOps.push(op); }
+const cloneState = (o) => JSON.parse(JSON.stringify(o));
+function applyOps(base, ops) {
+  const s = prepState(cloneState(base));
+  for (const op of ops) {
+    switch (op.op) {
+      case 'trashAdd': for (const k of op.keys) s.trash[k] = op.ts; break;
+      case 'trashDel': for (const k of op.keys) delete s.trash[k]; break;
+      case 'forget':
+        for (const k of op.keys) {
+          delete s.trash[k]; delete s.fav[k];
+          for (const n of Object.keys(s.albums)) { const l = s.albums[n]; if (Array.isArray(l) && l.includes(k)) s.albums[n] = l.filter((x) => x !== k); }
+        }
+        break;
+      case 'fav': for (const k of op.keys) { if (op.on) s.fav[k] = 1; else delete s.fav[k]; } break;
+      case 'albumCreate': if (!Array.isArray(s.albums[op.name])) s.albums[op.name] = []; break;
+      case 'albumAdd': s.albums[op.name] = [...new Set([...(Array.isArray(s.albums[op.name]) ? s.albums[op.name] : []), ...op.keys])]; break;
+      case 'albumRename':
+        if (op.from !== op.to && Array.isArray(s.albums[op.from])) {
+          const moved = s.albums[op.from]; delete s.albums[op.from];
+          s.albums[op.to] = Array.isArray(s.albums[op.to]) ? [...new Set([...s.albums[op.to], ...moved])] : moved;
+        }
+        break;
+      case 'albumDelete': delete s.albums[op.name]; break;
+    }
+  }
+  return s;
+}
+async function fetchServerState() {
+  const st = await loadJson('_index/state.json', { trash: {}, fav: {}, albums: {} }, true, true);
+  if (!st) throw new Error('Could not load the latest Trash list, so nothing was saved. Try again.');
+  return prepState(st);
+}
+async function putState(obj) {
+  const body = JSON.stringify(obj);
+  const r = await fetch(await signUrl('_index/state.json', 'PUT'), { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body });
+  if (!r.ok) throw new Error('Could not save (' + r.status + '). Check the bucket CORS rule.');
+  return body;
+}
+// Read-merge-write. The presigned B2 PUT has no If-Match check, so after writing we
+// read back: if something else landed in between, merge our operations again and rewrite.
+async function saveMergedState(epoch) {
+  if (!(await whenWritable())) throw new Error('Could not load the latest library');
+  if (epoch != null && epoch !== saveEpoch) return;
+  const ops = pendingOps.slice();
+  stateSaving = true;
+  try {
+    let merged = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const latest = await fetchServerState();
+      merged = applyOps(latest, ops);
+      const body = await putState(merged);
+      await new Promise((r) => setTimeout(r, 400));
+      let back = null;
+      try { back = await fetchServerState(); } catch (e) { back = null; }
+      if (!back || JSON.stringify(back) === body) break;
+      const redo = applyOps(back, ops);
+      if (JSON.stringify(redo) === JSON.stringify(back)) { merged = back; break; }
+      if (attempt === 2) { merged = redo; await putState(merged); }
+    }
+    pendingOps = pendingOps.slice(ops.length);
+    let fresh = merged;
+    try { fresh = await fetchServerState(); } catch (e) {}
+    state = applyOps(fresh, pendingOps);
+    persistCache();
+  } finally { stateSaving = false; }
+}
+// Refresh the in-memory state from the server (keeping this tab's unsaved changes).
+let refreshing = null, lastRefresh = 0;
+function refreshState(force) {
+  if (refreshing) return refreshing;
+  if (!token || $('#app').hidden || !baseReady || jsonBlocked || deleting || stateSaving || listing) return Promise.resolve(false);
+  if (!force && Date.now() - lastRefresh < 5000) return Promise.resolve(false);
+  refreshing = (async () => {
+    try {
+      await saveQ;
+      if (stateSaving || deleting || !baseReady || jsonBlocked) return false;
+      const fresh = await fetchServerState();
+      lastRefresh = Date.now();
+      const next = applyOps(fresh, pendingOps);
+      const changed = JSON.stringify(next) !== JSON.stringify(state);
+      state = next;
+      if (changed) {
+        persistCache(); renderQuiet();
+        if (!$('#lb').hidden) { const k = cur[lbIdx]; if (k) { $('#lbFav').textContent = state.fav[k] ? '\u2605 Favourited' : '\u2606 Favourite'; $('#lbTrash').textContent = state.trash[k] ? '\u21a9 Restore' : '\ud83d\uddd1 Trash'; } }
+      }
+      return changed;
+    } catch (e) { return false; }
+    finally { refreshing = null; }
+  })();
+  return refreshing;
 }
 
 // ====== login ======
@@ -462,7 +565,7 @@ async function start() {
       if (showed) jsonBlocked = true;
       else { idx = idx || { v: 1, items: {} }; st = st || { trash: {}, fav: {}, albums: {} }; }
     }
-    if (!jsonBlocked) { pendingIndex = idx; pendingState = prepState(st); }
+    if (!jsonBlocked) { pendingIndex = idx; pendingState = applyOps(prepState(st), pendingOps); }
     opened = true; release();
     const got = await listP;
     if (gen !== startGen) return;
@@ -476,6 +579,7 @@ async function start() {
     await persistCache();
     if (gen !== startGen) return;
     renderQuiet();
+    if (pendingOps.length && !jsonBlocked) saveState();
     if (jsonBlocked) setStatus('Could not load the latest library. Try Refresh before changing anything.');
   } catch (e) {
     if (gen !== startGen) return;
@@ -650,7 +754,7 @@ function renderAlbums(main) {
   if (listing) setStatus('Updating…');
   else setStatus('');
   const names = Object.keys(state.albums);
-  main.append(h('div', { class: 'sec' }, h('button', { class: 'ibtn', text: '＋ New album', onclick: async () => { const n = (prompt('Album name') || '').trim(); if (!n) return; if (!(await whenWritable())) return; if (!state.albums[n]) { state.albums[n] = []; saveState(); render(); } } })));
+  main.append(h('div', { class: 'sec' }, h('button', { class: 'ibtn', text: '＋ New album', onclick: async () => { const n = (prompt('Album name') || '').trim(); if (!n) return; if (!(await whenWritable())) return; if (!state.albums[n]) { state.albums[n] = []; noteOp({ op: 'albumCreate', name: n }); saveState(); render(); } } })));
   if (!names.length) { main.append(h('div', { class: 'empty', text: 'No albums yet. Select photos and choose "Album".' })); return; }
   const wrap = h('div', { class: 'albums' });
   for (const n of names) {
@@ -667,13 +771,13 @@ async function renameAlbum() {
   if (!n || n === view.album) return;
   if (!(await whenWritable())) return;
   if (state.albums[n] || !state.albums[view.album]) return;
-  state.albums[n] = state.albums[view.album]; delete state.albums[view.album]; view.album = n; saveState(); render();
+  state.albums[n] = state.albums[view.album]; delete state.albums[view.album]; noteOp({ op: 'albumRename', from: view.album, to: n }); view.album = n; saveState(); render();
 }
 async function deleteAlbum() {
   if (!confirm('Delete the album "' + view.album + '"? The photos stay in your library.')) return;
   if (!(await whenWritable())) return;
   if (!state.albums[view.album]) { view = { name: 'albums' }; render(); return; }
-  delete state.albums[view.album]; view = { name: 'albums' }; saveState(); render();
+  noteOp({ op: 'albumDelete', name: view.album }); delete state.albums[view.album]; view = { name: 'albums' }; saveState(); render();
 }
 
 // ====== selection ======
@@ -716,6 +820,7 @@ function keysInTrash(keys) {
   return out;
 }
 function forgetDeleted(k) {
+  noteOp({ op: 'forget', keys: [k] });
   dropped.add(k); added.delete(k);
   files.delete(k);
   delete index.items[k];
@@ -774,6 +879,9 @@ function askDelete(n) {
 async function deleteForever(keys) {
   if (deleting) return;
   if (!(await whenWritable())) return;
+  // Fresh re-read: only act on keys that are still in Trash on the server now.
+  try { await saveQ; state = applyOps(await fetchServerState(), pendingOps); }
+  catch (e) { return toast('Could not load the latest Trash list. Nothing was deleted.'); }
   const incoming = keys === 'all' ? [...files.keys()].filter((k) => state.trash[k]) : [...(keys || [])];
   if (!incoming.length) return toast('Trash is empty');
   const ks = keysInTrash(incoming);
@@ -851,9 +959,9 @@ async function act(what) {
   const ks = [...selected]; if (!ks.length) return toast('Select some photos first');
   const favOn = !ks.every((k) => state.fav[k]);
   if (!(await whenWritable())) return;
-  if (what === 'trash') ks.forEach((k) => (state.trash[k] = Date.now()));
-  else if (what === 'restore') ks.forEach((k) => delete state.trash[k]);
-  else if (what === 'fav') ks.forEach((k) => (favOn ? (state.fav[k] = 1) : delete state.fav[k]));
+  if (what === 'trash') { const ts = Date.now(); ks.forEach((k) => (state.trash[k] = ts)); noteOp({ op: 'trashAdd', keys: ks, ts }); }
+  else if (what === 'restore') { ks.forEach((k) => delete state.trash[k]); noteOp({ op: 'trashDel', keys: ks }); }
+  else if (what === 'fav') { ks.forEach((k) => (favOn ? (state.fav[k] = 1) : delete state.fav[k])); noteOp({ op: 'fav', keys: ks, on: favOn }); }
   else if (what === 'album') { if (!(await addToAlbum(ks))) return; }
   saveState(); setSelecting(false); render();
   toast(what === 'trash' ? ks.length + ' moved to Trash' : what === 'restore' ? ks.length + ' restored' : 'Done');
@@ -871,6 +979,7 @@ async function addToAlbum(keys) {
   if (v == null) return false;
   let name = v; if (v === '__new') { name = (prompt('Album name') || '').trim(); if (!name) return false; }
   state.albums[name] = [...new Set([...(state.albums[name] || []), ...keys])];
+  noteOp({ op: 'albumAdd', name, keys: [...keys] });
   saveState(); toast('Added to ' + name); return true;
 }
 
@@ -901,13 +1010,14 @@ $('#lbFav').onclick = async () => {
   const favOn = !state.fav[k];
   if (!(await whenWritable())) return;
   if (favOn) state.fav[k] = 1; else delete state.fav[k];
+  noteOp({ op: 'fav', keys: [k], on: favOn });
   saveState(); showLb();
 };
 $('#lbTrash').onclick = async () => {
   const k = cur[lbIdx]; if (!k) return;
   const restore = !!state.trash[k];
   if (!(await whenWritable())) return;
-  if (restore) { delete state.trash[k]; toast('Restored'); } else { state.trash[k] = Date.now(); toast('Moved to Trash'); }
+  if (restore) { delete state.trash[k]; noteOp({ op: 'trashDel', keys: [k] }); toast('Restored'); } else { const ts = Date.now(); state.trash[k] = ts; noteOp({ op: 'trashAdd', keys: [k], ts }); toast('Moved to Trash'); }
   saveState(); closeLb(); render();
 };
 $('#lbAlbum').onclick = async () => { const k = cur[lbIdx]; if (!k) return; if (await addToAlbum([k])) saveState(); };
@@ -1076,7 +1186,11 @@ document.addEventListener('click', () => ($('#menu').hidden = true));
 $('#mScan').onclick = scan;
 $('#mRefresh').onclick = () => { $('#menu').hidden = true; start(); };
 $('#mOut').onclick = logout;
-$('#tabs').addEventListener('click', (e) => { const b = e.target.closest('.tab'); if (!b) return; view = { name: b.dataset.v }; setSelecting(false); render(); });
+$('#tabs').addEventListener('click', (e) => { const b = e.target.closest('.tab'); if (!b) return; view = { name: b.dataset.v }; setSelecting(false); render(); refreshState(b.dataset.v === 'trash'); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshState(true); });
+window.addEventListener('focus', () => refreshState(true));
+window.addEventListener('pageshow', () => refreshState(true));
+setInterval(() => { if (!document.hidden) refreshState(true); }, 120000);
 
 if (token) start();
 </script>
