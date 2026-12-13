@@ -7,7 +7,7 @@
 <link rel="apple-touch-icon" href="apple-touch-icon.png?v=1">
 <meta name="apple-mobile-web-app-title" content="PhotosApp">
 <title>Photos</title>
-<!-- site-ver 2026-12-12.3: Only keep the photos near the screen in the page, so opening, sorting, and selecting stay quick -->
+<!-- site-ver 2026-12-13.1: Software tab for installers and other files, kept out of the photo library -->
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='22' fill='%231a73e8'/%3E%3Ccircle cx='50' cy='50' r='22' fill='none' stroke='white' stroke-width='9'/%3E%3C/svg%3E">
 <style>
 :root{--bg:#f6f7f9;--panel:#ffffff;--line:#dde1e7;--text:#1f2328;--mute:#5f6772;--accent:#1a73e8;--danger:#d93025;--tile:#e9ecf1;--hover:#eef0f4;--safe-b:env(safe-area-inset-bottom,0px);--safe-t:env(safe-area-inset-top,0px)}
@@ -74,6 +74,12 @@ main{padding:0 0 calc(90px + var(--safe-b))}
 #modal h3{margin:0 0 4px}
 #modal .opt{padding:12px;border-radius:10px;background:var(--hover);text-align:left}
 #modal .cancel{background:none;color:var(--mute)}
+#modal p{margin:0;color:var(--mute);font-size:14px}
+.soft-list{display:grid;gap:8px;padding:12px}
+.soft-row{display:flex;align-items:center;gap:10px;flex-wrap:wrap;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:12px 14px}
+.soft-row .nm{flex:1 1 180px;font-weight:600;word-break:break-word}
+.soft-row .meta{flex:1 1 160px;color:var(--mute);font-size:13px}
+.soft-row .acts{display:flex;gap:8px;flex:none}
 #toast{position:fixed;left:50%;bottom:calc(80px + var(--safe-b));transform:translateX(-50%);background:#2b3040;color:#fff;padding:10px 16px;border-radius:10px;z-index:90;max-width:90%}
 @media(max-width:520px){.row{flex-wrap:wrap;row-gap:6px}.row h1{flex:1 1 auto}#title{order:1}#bSelect{order:2}#bUpload{order:3}#bMenu{order:4}#sortSel,#sizeSel{order:5;flex:1 1 42%;min-width:0;max-width:none!important}}
 </style>
@@ -105,6 +111,7 @@ main{padding:0 0 calc(90px + var(--safe-b))}
       <button class="tab" data-v="fav">Favourites</button>
       <button class="tab" data-v="albums">Albums</button>
       <button class="tab" data-v="trash">Trash</button>
+      <button class="tab" data-v="software">Software</button>
     </div>
     <div id="menu" hidden>
       <button id="mScan">Scan new photos</button>
@@ -115,6 +122,7 @@ main{padding:0 0 calc(90px + var(--safe-b))}
   <div id="status"></div>
   <main id="main"></main>
   <input id="file" type="file" multiple accept="image/*,video/*" hidden>
+  <input id="softFile" type="file" multiple hidden>
   <div id="selbar" hidden></div>
 </div>
 
@@ -138,11 +146,14 @@ main{padding:0 0 calc(90px + var(--safe-b))}
 // ====== settings ======
 // Address of your Cloudflare Worker (see README). Change if you move the Worker to a different address.
 const API = 'https://photos-api.hafezban.workers.dev';
-const SITE_VER = '2026-12-12.3';
+const SITE_VER = '2026-12-13.1';
+const SOFT_PREFIX = 'Software/';
 
 const IMG_RE = /\.(jpe?g|png|gif|webp|heic|heif|avif|bmp|tiff?)$/i;
 const VID_RE = /\.(mp4|mov|m4v|webm|3gp|avi|mkv)$/i;
 const isMedia = (k) => IMG_RE.test(k) || VID_RE.test(k);
+// Software backups live in their own folder. They are never photos, even if the name looks like one.
+const isLibraryFile = (k) => typeof k === 'string' && isMedia(k) && !k.startsWith('_thumbs/') && !k.startsWith('_index/') && !k.startsWith(SOFT_PREFIX);
 const THUMB = (k) => '_thumbs/' + k + '.jpg';
 
 // ====== helpers ======
@@ -226,7 +237,7 @@ async function saveJson(key, obj, epoch) {
   if (key === '_index/state.json') return saveMergedState(epoch);
   if (!(await whenWritable())) throw new Error('Could not load the latest library');
   if (epoch != null && epoch !== saveEpoch) return;
-  if (key === '_index/index.json') obj = index;
+  if (key === '_index/index.json') obj = dropSoftwareMeta(index);
   const r = await fetch(await signUrl(key, 'PUT'), { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(obj) });
   if (!r.ok) throw new Error('Could not save (' + r.status + '). Check the bucket CORS rule.');
   if (key === '_index/index.json') persistCache();
@@ -257,7 +268,8 @@ async function saveIndexAndState() {
   await job;
 }
 
-function setStatus(text, pct) {
+function setStatus(text, pct, force) {
+  if (softUploading && !force) return;
   const s = $('#status'); s.replaceChildren(h('span', { text }));
   if (pct != null) s.append(h('div', { class: 'bar' }, h('i', { style: 'width:' + Math.round(pct * 100) + '%' })));
 }
@@ -401,7 +413,19 @@ function armWritable() {
 function prepState(st) {
   const s = st && typeof st === 'object' && !Array.isArray(st) ? st : { trash: {}, fav: {}, albums: {} };
   s.trash ||= {}; s.fav ||= {}; s.albums ||= {};
+  for (const bucket of ['trash', 'fav']) {
+    for (const k of Object.keys(s[bucket])) if (k.startsWith(SOFT_PREFIX)) delete s[bucket][k];
+  }
+  for (const n of Object.keys(s.albums)) {
+    if (Array.isArray(s.albums[n])) s.albums[n] = s.albums[n].filter((k) => typeof k !== 'string' || !k.startsWith(SOFT_PREFIX));
+  }
   return s;
+}
+function dropSoftwareMeta(idx) {
+  const items = idx && idx.items;
+  if (!items || typeof items !== 'object' || Array.isArray(items)) return idx;
+  for (const k of Object.keys(items)) if (k.startsWith(SOFT_PREFIX)) delete items[k];
+  return idx;
 }
 function ensureBase() {
   if (baseReady) return true;
@@ -462,21 +486,31 @@ function validLibrary(rec) {
   if (!rec.state || typeof rec.state !== 'object' || Array.isArray(rec.state)) return false;
   for (let i = 0; i < rec.files.length; i++) {
     const f = rec.files[i];
-    if (!f || typeof f.k !== 'string' || typeof f.s !== 'number' || !isFinite(f.s) || !isMedia(f.k)) return false;
+    if (!f || typeof f.k !== 'string' || typeof f.s !== 'number' || !isFinite(f.s) || !isLibraryFile(f.k)) return false;
     if (f.k.startsWith('_thumbs/') || f.k.startsWith('_index/')) return false;
   }
   return true;
 }
+function stripSoftware(rec) {
+  if (!rec || !Array.isArray(rec.files)) return rec;
+  const files = rec.files.filter((f) => !(f && typeof f.k === 'string' && f.k.startsWith(SOFT_PREFIX)));
+  const items = rec.index && rec.index.items;
+  if (!items || typeof items !== 'object' || Array.isArray(items)) return files.length === rec.files.length ? rec : { ...rec, files };
+  const next = { ...items };
+  let dirty = files.length !== rec.files.length;
+  for (const k of Object.keys(next)) if (k.startsWith(SOFT_PREFIX)) { delete next[k]; dirty = true; }
+  return dirty ? { ...rec, files, index: { ...rec.index, items: next } } : rec;
+}
 async function readCache() {
   try {
-    const rec = await idbStore('readonly', (s) => s.get('library'));
+    const rec = stripSoftware(await idbStore('readonly', (s) => s.get('library')));
     return validLibrary(rec) ? rec : null;
   } catch (e) { return null; }
 }
 function packFiles() {
   const arr = [];
   for (const f of files.values()) {
-    if (!f || typeof f.k !== 'string' || !isMedia(f.k) || f.k.startsWith('_thumbs/') || f.k.startsWith('_index/')) continue;
+    if (!isLibraryFile(f.k)) continue;
     const s = typeof f.s === 'number' && isFinite(f.s) ? f.s : (Number(f.s) || 0);
     arr.push({ k: f.k, s, m: f.m });
   }
@@ -502,7 +536,7 @@ function adoptCache(rec) {
 function takeList(list) {
   const next = new Map();
   for (const f of list) {
-    if (!f || typeof f.k !== 'string' || f.k.startsWith('_thumbs/') || f.k.startsWith('_index/') || !isMedia(f.k)) continue;
+    if (!f || !isLibraryFile(f.k)) continue;
     if (dropped.has(f.k)) {
       if (!added.has(f.k)) continue;
       dropped.delete(f.k);
@@ -513,7 +547,7 @@ function takeList(list) {
   for (const k of added) {
     if (dropped.has(k)) continue;
     const f = files.get(k);
-    if (f && !next.has(k)) next.set(k, f);
+    if (f && isLibraryFile(k) && !next.has(k)) next.set(k, f);
   }
   files = next;
 }
@@ -542,7 +576,7 @@ async function listAll(gen, progress) {
       }
       if (thumb) { items = kept; tok = null; startAfter = '_thumbs0'; jumped = true; }
     }
-    out.push(...items);
+    out.push(...items.filter((f) => !(f && typeof f.k === 'string' && f.k.startsWith(SOFT_PREFIX))));
     if (progress && gen === startGen) setStatus('Loading list… ' + out.length);
     if (!tok && !startAfter) break;
   }
@@ -575,6 +609,7 @@ function sameState(a, b) {
   return JSON.stringify(a) === JSON.stringify(b);
 }
 function libraryStatus() {
+  if (view.name === 'software' || softUploading) return;
   if (view.name === 'albums') { setStatus(listing ? 'Updating…' : ''); return; }
   if (listing) { setStatus('Updating…'); return; }
   const unscanned = files.size ? [...files.keys()].filter((k) => { const x = index.items[k]; return !x || (!x.th && (x.err || /\.(hei[cf]|mp4|mov|m4v|3gp)$/i.test(k))); }).length : 0;
@@ -607,7 +642,7 @@ async function start() {
       if (showed) jsonBlocked = true;
       else { idx = idx || { v: 1, items: {} }; st = st || { trash: {}, fav: {}, albums: {} }; }
     }
-    if (!jsonBlocked) { pendingIndex = idx; pendingState = applyOps(prepState(st), pendingOps); }
+    if (!jsonBlocked) { pendingIndex = dropSoftwareMeta(idx); pendingState = applyOps(prepState(st), pendingOps); }
     opened = true; release();
     const got = await listP;
     if (gen !== startGen) return;
@@ -731,7 +766,7 @@ function removeTiles(dropKeys) {
 // A server refresh often changes Trash, favourites, or albums the current screen does not show.
 // Update the tiles that actually changed instead of rebuilding every photo.
 function syncView(prev) {
-  if (!prev || $('#app').hidden) return;
+  if (!prev || $('#app').hidden || view.name === 'software') return;
   if (uiBusy()) { deferPaint = true; return; }
   if (deferPaint) { renderQuiet(); return; }
   if (view.name === 'albums') {
@@ -1135,17 +1170,36 @@ function hookVirt() {
   document.addEventListener('scroll', scheduleMount, { passive: true, capture: true });
   window.addEventListener('resize', onVirtResize);
 }
+function scrollActiveTab() {
+  const b = document.querySelector('.tab.on');
+  const parent = b && b.parentElement;
+  if (!b || !parent) return;
+  const left = b.offsetLeft;
+  const right = left + b.offsetWidth;
+  if (left < parent.scrollLeft) parent.scrollLeft = left;
+  else if (right > parent.scrollLeft + parent.clientWidth) parent.scrollLeft = right - parent.clientWidth;
+}
+window.addEventListener('resize', scrollActiveTab);
 function render() {
   ensureBase();
   deferPaint = false;
   observer.disconnect();
   releaseMounted();
   const main = $('#main'); main.replaceChildren();
+  const soft = view.name === 'software';
   document.querySelectorAll('.tab').forEach((b) => b.classList.toggle('on', b.dataset.v === (view.name === 'album' ? 'albums' : view.name)));
-  $('#title').textContent = view.name === 'album' ? view.album : 'Photos';
-  main.classList.toggle('selecting', selecting);
-  updateSelBar();
+  scrollActiveTab();
+  $('#sortSel').hidden = soft;
+  $('#bSelect').hidden = soft;
+  $('#sizeSel').hidden = soft;
+  $('#mScan').hidden = soft;
+  $('#title').textContent = soft ? 'Software' : (view.name === 'album' ? view.album : 'Photos');
+  document.title = soft ? 'Software' : 'Photos';
+  main.classList.toggle('selecting', selecting && !soft);
+  if (soft) $('#selbar').hidden = true;
+  else updateSelBar();
   cur = [];
+  if (soft) return renderSoftware(main);
 
   if (view.name === 'albums') { libraryStatus(); return renderAlbums(main); }
 
@@ -1606,15 +1660,250 @@ async function uploadFiles(list) {
   render(); toast(bad ? 'Uploaded ' + (arr.length - bad) + ', failed ' + bad : 'Uploaded ' + arr.length);
 }
 
+// ====== software backups (separate from the photo library) ======
+let softFiles = null, softLoaded = false, softLoading = false, softError = '', softUploading = false, softGen = 0;
+const SOFT_SERVER_MSG = 'Software upload is not switched on yet. The photos server needs a one-time update.';
+function softServerMissing(e) { return e && /not found|failed \(404\)/i.test(String(e.message || e)); }
+function fmtSoftDate(m) {
+  const t = Date.parse(m);
+  if (!isFinite(t)) return '';
+  return new Date(t).toLocaleString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+}
+function fmtSoftSize(n) { return n ? fmtSize(n) : '0 B'; }
+async function loadSoftware() {
+  const gen = ++softGen;
+  softLoading = true;
+  softError = '';
+  try {
+    const out = [];
+    let tok = null;
+    for (;;) {
+      let q = '?prefix=' + encodeURIComponent(SOFT_PREFIX);
+      if (tok) q += '&token=' + encodeURIComponent(tok);
+      const r = await api('/list' + q);
+      if (gen !== softGen) return;
+      for (const f of r.items || []) {
+        if (!f || typeof f.k !== 'string' || !f.k.startsWith(SOFT_PREFIX) || f.k.slice(SOFT_PREFIX.length).includes('/')) continue;
+        out.push({ k: f.k, s: Number(f.s) || 0, m: f.m || '' });
+      }
+      tok = r.next || null;
+      if (!tok) break;
+    }
+    if (gen !== softGen) return;
+    softFiles = out;
+    softLoaded = true;
+  } catch (e) {
+    if (gen !== softGen) return;
+    if (!softFiles) softError = e.message;
+    else toast(e.message);
+  } finally {
+    if (gen === softGen) softLoading = false;
+  }
+  if (gen === softGen && view.name === 'software') render();
+}
+function renderSoftware(main) {
+  if (!softLoaded && !softLoading && !softError) loadSoftware();
+  const items = (softFiles || []).slice().sort((a, b) => (Date.parse(b.m) || 0) - (Date.parse(a.m) || 0) || a.k.localeCompare(b.k));
+  if (!softUploading) {
+    if (softError && !softFiles) setStatus('Error: ' + softError);
+    else if (!softLoaded) setStatus('Loading…');
+    else setStatus(items.length ? items.length + (items.length === 1 ? ' file' : ' files') : '');
+  }
+  if (!softLoaded && !items.length) {
+    if (softError) main.append(h('div', { class: 'empty', text: 'Could not load the software list. Use Refresh in the ⋯ menu.' }));
+    return;
+  }
+  if (!items.length) {
+    main.append(h('div', { class: 'empty', text: 'No software backed up yet. Use Upload to add installers, zip files, or disc images.' }));
+    return;
+  }
+  const list = h('div', { class: 'soft-list' });
+  for (const f of items) {
+    const name = f.k.slice(SOFT_PREFIX.length);
+    list.append(h('div', { class: 'soft-row' },
+      h('div', { class: 'nm', text: name }),
+      h('div', { class: 'meta', text: fmtSoftSize(f.s) + ' · ' + fmtSoftDate(f.m) }),
+      h('div', { class: 'acts' },
+        h('button', { class: 'ibtn', text: 'Download', onclick: () => downloadSoftware(f) }),
+        h('button', { class: 'ibtn danger', text: 'Delete', onclick: () => deleteSoftware(f) })
+      )
+    ));
+  }
+  main.append(list);
+}
+function askSoftwareDelete(name) {
+  return new Promise((res) => {
+    const m = $('#modal');
+    let settled = false;
+    const done = (v) => { if (settled) return; settled = true; m.hidden = true; res(v); flushDeferred(); };
+    m.replaceChildren(h('div', { class: 'box' },
+      h('h3', { text: 'Delete this file?' }),
+      h('p', { text: 'Delete ' + name + '? This removes it from the backup. This cannot be undone.', style: 'word-break:break-word' }),
+      h('button', { class: 'ibtn danger', text: 'Delete forever', onclick: () => done(true) }),
+      h('button', { class: 'opt cancel', text: 'Cancel', onclick: () => done(false) })
+    ));
+    m.hidden = false;
+  });
+}
+async function downloadSoftware(f) {
+  try {
+    if (!softUploading) setStatus('Preparing download…');
+    const r = await api('/sign', { method: 'POST', body: JSON.stringify({ items: [{ key: f.k, method: 'GET', download: true }], expires: 86400 }) });
+    const it = r.items && r.items[0];
+    if (!it || !it.url) throw new Error((it && it.error) || 'Could not start download');
+    const a = document.createElement('a');
+    a.href = it.url;
+    a.rel = 'noopener';
+    document.body.append(a);
+    a.click();
+    a.remove();
+  } catch (e) { toast(e.message); }
+  finally { if (view.name === 'software' && !softUploading) render(); }
+}
+async function deleteSoftware(f) {
+  if (softUploading) return toast('Wait until the upload finishes');
+  const name = f.k.slice(SOFT_PREFIX.length);
+  if (!(await askSoftwareDelete(name))) return;
+  setStatus('Deleting ' + name + '…');
+  try {
+    await api('/software/delete', { method: 'POST', body: JSON.stringify({ key: f.k }) });
+    softFiles = (softFiles || []).filter((x) => x.k !== f.k);
+    toast('Deleted ' + name);
+  } catch (e) {
+    toast(softServerMissing(e) ? 'Deleting software is not switched on yet. The photos server needs a one-time update.' : e.message);
+  }
+  if (view.name === 'software') render();
+}
+function putBlob(url, blob, onLoaded) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('PUT', url);
+    xhr.timeout = 0;
+    xhr.upload.onprogress = (e) => { if (e.lengthComputable && onLoaded) onLoaded(e.loaded); };
+    xhr.onload = () => (xhr.status >= 200 && xhr.status < 300) ? resolve() : reject(new Error('upload failed (' + xhr.status + ')'));
+    xhr.onerror = () => reject(new Error('network error during upload'));
+    xhr.ontimeout = () => reject(new Error('upload timed out'));
+    xhr.send(blob);
+  });
+}
+async function putWithRetry(url, blob, onLoaded) {
+  let last;
+  for (let attempt = 1; attempt <= 4; attempt++) {
+    try { await putBlob(url, blob, onLoaded); return; }
+    catch (e) {
+      last = e;
+      if (attempt === 4) break;
+      await new Promise((r) => setTimeout(r, 800 * attempt));
+    }
+  }
+  throw last;
+}
+async function uploadOneSoftware(file, onProgress) {
+  let started;
+  try {
+    started = await api('/software/upload/start', { method: 'POST', body: JSON.stringify({ name: file.name, size: file.size, type: file.type || 'application/octet-stream' }) });
+  } catch (e) {
+    if (softServerMissing(e)) throw new Error(SOFT_SERVER_MSG);
+    throw e;
+  }
+  try {
+    if (started.mode === 'single') {
+      if (!started.url || !started.key) throw new Error('Could not start the upload');
+      await putWithRetry(started.url, file, (n) => onProgress(n, file.size));
+      return started.key;
+    }
+    const partSize = Number(started.partSize);
+    const partCount = Number(started.partCount);
+    if (!started.key || !started.uploadId || !partSize || !partCount) throw new Error('Could not start the upload');
+    let sent = 0;
+    for (let i = 1; i <= partCount; i++) {
+      const slice = file.slice(sent, Math.min(file.size, sent + partSize));
+      let last;
+      for (let attempt = 1; attempt <= 4; attempt++) {
+        try {
+          const part = await api('/software/upload/part', { method: 'POST', body: JSON.stringify({ key: started.key, uploadId: started.uploadId, partNumber: i }) });
+          if (!part.url) throw new Error('Could not get an upload link');
+          await putBlob(part.url, slice, (n) => onProgress(sent + n, file.size));
+          last = null;
+          break;
+        } catch (e) {
+          last = e;
+          if (e && e.message === 'Session expired') throw e;
+          if (attempt === 4) break;
+          await new Promise((r) => setTimeout(r, 800 * attempt));
+        }
+      }
+      if (last) throw last;
+      sent += slice.size;
+      onProgress(sent, file.size);
+    }
+    await api('/software/upload/complete', { method: 'POST', body: JSON.stringify({ key: started.key, uploadId: started.uploadId, partCount }) });
+    return started.key;
+  } catch (e) {
+    if (started && started.uploadId && started.key) {
+      try { await api('/software/upload/abort', { method: 'POST', body: JSON.stringify({ key: started.key, uploadId: started.uploadId }) }); } catch (err) {}
+    }
+    throw e;
+  }
+}
+async function uploadSoftware(list) {
+  const arr = [...list];
+  if (!arr.length) return;
+  if (softUploading) return toast('An upload is already running');
+  softUploading = true;
+  const total = arr.reduce((sum, f) => sum + (f.size || 0), 0) || 1;
+  let base = 0, bad = 0;
+  const relock = () => { if (document.visibilityState === 'visible') holdWake(); };
+  document.addEventListener('visibilitychange', relock);
+  try {
+    await holdWake();
+    for (let i = 0; i < arr.length; i++) {
+      const file = arr[i];
+      const label = 'Uploading ' + (i + 1) + ' / ' + arr.length + ': ' + file.name;
+      try {
+        const key = await uploadOneSoftware(file, (n) => {
+          const pct = Math.max(0, Math.min(1, (base + n) / total));
+          setStatus(label + ' · ' + Math.round(pct * 100) + '%', pct, true);
+        });
+        softFiles = (softFiles || []).filter((f) => f.k !== key);
+        softFiles.push({ k: key, s: file.size, m: new Date().toISOString() });
+        softLoaded = true;
+        if (view.name === 'software') render();
+      } catch (e) {
+        bad++;
+        toast(file.name + ': ' + (e.message || 'Upload failed'));
+        if (e && e.message === 'Session expired') break;
+      }
+      base += file.size || 0;
+    }
+  } finally {
+    document.removeEventListener('visibilitychange', relock);
+    await dropWake();
+    softUploading = false;
+  }
+  try { await loadSoftware(); } catch (e) {}
+  if (view.name !== 'software') libraryStatus();
+  if (bad === 0) toast('Uploaded ' + arr.length);
+  else if (bad < arr.length) toast('Uploaded ' + (arr.length - bad) + ', failed ' + bad);
+}
+
 // ====== buttons ======
 $('#bSelect').onclick = () => setSelecting(!selecting);
-$('#bUpload').onclick = () => $('#file').click();
+$('#bUpload').onclick = () => (view.name === 'software' ? $('#softFile') : $('#file')).click();
 { const ss = $('#sizeSel'); ss.value = sizeMode; ss.onchange = () => { sizeMode = ss.value; try { localStorage.setItem('photos_size', sizeMode); } catch (e) {} toast(sizeMode === 'orig' ? 'Uploads: original size' : sizeMode === 'med' ? 'Uploads: photos 2048 px, videos 1080p' : 'Uploads: photos 1024 px, videos 720p'); }; }
 $('#file').onchange = (e) => { uploadFiles(e.target.files); e.target.value = ''; };
+$('#softFile').onchange = (e) => { const picked = [...e.target.files]; e.target.value = ''; uploadSoftware(picked); };
 $('#bMenu').onclick = (e) => { e.stopPropagation(); $('#menu').hidden = !$('#menu').hidden; };
 document.addEventListener('click', () => ($('#menu').hidden = true));
 $('#mScan').onclick = scan;
-$('#mRefresh').onclick = () => { $('#menu').hidden = true; start(); };
+$('#mRefresh').onclick = () => {
+  $('#menu').hidden = true;
+  if (view.name === 'software') {
+    if (softUploading) return toast('Wait until the upload finishes');
+    softLoaded = false; softError = ''; loadSoftware(); return;
+  }
+  start();
+};
 $('#mOut').onclick = logout;
 $('#tabs').addEventListener('click', (e) => { const b = e.target.closest('.tab'); if (!b) return; view = { name: b.dataset.v }; setSelecting(false); render(); refreshState(b.dataset.v === 'trash'); });
 document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshState(true); });
