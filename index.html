@@ -7,7 +7,7 @@
 <link rel="apple-touch-icon" href="apple-touch-icon.png?v=1">
 <meta name="apple-mobile-web-app-title" content="PhotosApp">
 <title>Photos</title>
-<!-- site-ver 2026-12-12.1: Trash/favourites/albums save by merging with the latest server copy -->
+<!-- site-ver 2026-12-12.2: Skip drawing photos that are off screen, and don't rebuild the page when a background update doesn't change this screen -->
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='22' fill='%231a73e8'/%3E%3Ccircle cx='50' cy='50' r='22' fill='none' stroke='white' stroke-width='9'/%3E%3C/svg%3E">
 <style>
 :root{--bg:#f6f7f9;--panel:#ffffff;--line:#dde1e7;--text:#1f2328;--mute:#5f6772;--accent:#1a73e8;--danger:#d93025;--tile:#e9ecf1;--hover:#eef0f4;--safe-b:env(safe-area-inset-bottom,0px);--safe-t:env(safe-area-inset-top,0px)}
@@ -41,7 +41,8 @@ main{padding:0 0 calc(90px + var(--safe-b))}
 .sec{padding:14px 12px 6px;font-weight:600;display:flex;align-items:center;gap:10px}
 .sec small{color:var(--mute);font-weight:400}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(108px,1fr));gap:3px;padding:0 3px}
-.tile{position:relative;aspect-ratio:1;background:var(--tile);overflow:hidden;cursor:pointer}
+.day{content-visibility:auto;contain-intrinsic-size:auto 320px auto 280px}
+.tile{position:relative;aspect-ratio:1;background:var(--tile);overflow:hidden;cursor:pointer;content-visibility:auto;contain-intrinsic-size:auto var(--tile,112px) auto var(--tile,112px)}
 .tile img{width:100%;height:100%;object-fit:cover;display:block}
 .tile .ph{position:absolute;inset:0;display:grid;place-items:center;color:var(--mute);font-size:12px;text-align:center;padding:6px;word-break:break-all}
 .tile .vid{position:absolute;right:6px;bottom:6px;background:rgba(0,0,0,.6);color:#fff;border-radius:6px;padding:1px 6px;font-size:12px}
@@ -138,7 +139,7 @@ main{padding:0 0 calc(90px + var(--safe-b))}
 // ====== settings ======
 // Address of your Cloudflare Worker (see README). Change if you move the Worker to a different address.
 const API = 'https://photos-api.hafezban.workers.dev';
-const SITE_VER = '2026-12-12.1';
+const SITE_VER = '2026-12-12.2';
 
 const IMG_RE = /\.(jpe?g|png|gif|webp|heic|heif|avif|bmp|tiff?)$/i;
 const VID_RE = /\.(mp4|mov|m4v|webm|3gp|avi|mkv)$/i;
@@ -333,8 +334,10 @@ async function saveMergedState(epoch) {
     pendingOps = pendingOps.slice(ops.length);
     let fresh = merged;
     try { fresh = await fetchServerState(); } catch (e) {}
+    const prev = state;
     state = applyOps(fresh, pendingOps);
     persistCache();
+    syncView(prev);
   } finally { stateSaving = false; }
 }
 // Refresh the in-memory state from the server (keeping this tab's unsaved changes).
@@ -351,9 +354,11 @@ function refreshState(force) {
       lastRefresh = Date.now();
       const next = applyOps(fresh, pendingOps);
       const changed = JSON.stringify(next) !== JSON.stringify(state);
+      const prev = state;
       state = next;
       if (changed) {
-        persistCache(); renderQuiet();
+        persistCache();
+        syncView(prev);
         if (!$('#lb').hidden) { const k = cur[lbIdx]; if (k) { $('#lbFav').textContent = state.fav[k] ? '\u2605 Favourited' : '\u2606 Favourite'; $('#lbTrash').textContent = state.trash[k] ? '\u21a9 Restore' : '\ud83d\uddd1 Trash'; } }
       }
       return changed;
@@ -598,13 +603,132 @@ const observer = new IntersectionObserver((entries) => {
   }
 }, { rootMargin: '600px' });
 
-function visibleKeys() {
-  const all = [...files.keys()], gone = (k) => !!state.trash[k];
+function visibleKeys(st) {
+  st = st || state;
+  const all = [...files.keys()], gone = (k) => !!st.trash[k];
   if (view.name === 'hq') return all.filter((k) => k.startsWith('uploads/highquality/') && !gone(k));
-  if (view.name === 'fav') return all.filter((k) => state.fav[k] && !gone(k));
+  if (view.name === 'fav') return all.filter((k) => st.fav[k] && !gone(k));
   if (view.name === 'trash') return all.filter(gone);
-  if (view.name === 'album') return (state.albums[view.album] || []).filter((k) => files.has(k) && !gone(k));
+  if (view.name === 'album') return (st.albums[view.album] || []).filter((k) => files.has(k) && !gone(k));
   return all.filter((k) => !gone(k));
+}
+function orderedKeys(st) {
+  const ks = visibleKeys(st);
+  const un = [], ix = [];
+  for (const k of ks) (index.items[k] ? ix : un).push(k);
+  ix.sort(sorter);
+  return un.concat(ix);
+}
+let gridMetric = null, gridMetricW = -1, headerPx = 0;
+function headerHeight() {
+  if (headerPx) return headerPx;
+  const sec = document.createElement('div');
+  sec.className = 'sec';
+  sec.style.visibility = 'hidden';
+  sec.textContent = 'Wed 12 Dec 2026';
+  document.body.append(sec);
+  headerPx = sec.offsetHeight || 41;
+  sec.remove();
+  return headerPx;
+}
+function gridMetrics() {
+  const w = document.documentElement.clientWidth || 360;
+  if (gridMetric && gridMetricW === w) return gridMetric;
+  gridMetricW = w;
+  const gap = 3, min = 108, pad = 6;
+  const inner = Math.max(min, w - pad);
+  const cols = Math.max(1, Math.floor((inner + gap) / (min + gap)));
+  const cell = (inner - (cols - 1) * gap) / cols;
+  gridMetric = { cols, cell, gap, inner, head: headerHeight(), rowH: cell + gap };
+  return gridMetric;
+}
+function sizeDay(day, n) {
+  const m = gridMetrics();
+  const rows = Math.max(1, Math.ceil((n || 1) / m.cols));
+  const gridH = rows * m.cell + Math.max(0, rows - 1) * m.gap;
+  const height = Math.round(m.head + gridH);
+  day.style.containIntrinsicSize = 'auto ' + Math.round(m.inner) + 'px auto ' + height + 'px';
+  day.style.setProperty('--tile', m.cell + 'px');
+  day.dataset.n = String(n);
+}
+function sameKeys(a, b) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+function onlyRemovals(before, after) {
+  if (after.length > before.length) return false;
+  let j = 0;
+  for (let i = 0; i < before.length && j < after.length; i++) if (before[i] === after[j]) j++;
+  return j === after.length;
+}
+function albumSig(st) {
+  const albums = st.albums || {};
+  const parts = [];
+  for (const n of Object.keys(albums)) {
+    const list = Array.isArray(albums[n]) ? albums[n] : [];
+    let count = 0, cover = '';
+    for (const k of list) {
+      if (!files.has(k) || st.trash[k]) continue;
+      count++;
+      if (!cover && index.items[k] && index.items[k].th) cover = k;
+    }
+    parts.push(n + '\0' + count + '\0' + cover);
+  }
+  return parts.join('\n');
+}
+function paintFav(el, k) {
+  if (!el) return;
+  const on = !!state.fav[k];
+  const star = el.querySelector('.fav');
+  if (on && !star) el.append(h('span', { class: 'fav', text: '★' }));
+  else if (!on && star) star.remove();
+}
+function paintFavKeys(keys) {
+  if (!keys.length) return;
+  const want = new Set(keys);
+  document.querySelectorAll('#main .tile').forEach((el) => { if (want.has(el.dataset.k)) paintFav(el, el.dataset.k); });
+}
+function removeTiles(dropKeys) {
+  const drop = new Set(dropKeys);
+  document.querySelectorAll('#main .tile').forEach((t) => {
+    if (!drop.has(t.dataset.k)) return;
+    const grid = t.parentElement;
+    t.remove();
+    if (!grid || grid.querySelector('.tile')) return;
+    const day = grid.parentElement;
+    if (day && day.classList.contains('day')) day.remove();
+    else grid.remove();
+  });
+}
+// A server refresh often changes Trash, favourites, or albums the current screen does not show.
+// Update the tiles that actually changed instead of rebuilding every photo.
+function syncView(prev) {
+  if (!prev || $('#app').hidden) return;
+  if (uiBusy()) { deferPaint = true; return; }
+  if (deferPaint) { renderQuiet(); return; }
+  if (view.name === 'albums') {
+    if (albumSig(prev) !== albumSig(state)) renderQuiet();
+    return;
+  }
+  const before = orderedKeys(prev);
+  const after = orderedKeys(state);
+  if (sameKeys(before, after)) {
+    const favs = [];
+    for (const k of after) if (!!prev.fav[k] !== !!state.fav[k]) favs.push(k);
+    paintFavKeys(favs);
+    return;
+  }
+  if (!after.length || !onlyRemovals(before, after)) { renderQuiet(); return; }
+  const keep = new Set(after);
+  const gone = [];
+  for (const k of before) if (!keep.has(k)) gone.push(k);
+  removeTiles(gone);
+  cur = after;
+  const favs = [];
+  for (const k of after) if (!!prev.fav[k] !== !!state.fav[k]) favs.push(k);
+  paintFavKeys(favs);
+  if (!document.querySelector('#main .tile')) renderQuiet();
 }
 
 function tile(k) {
@@ -642,6 +766,8 @@ function tile(k) {
     const x1 = Math.min(sx, e.clientX), y1 = Math.min(sy, e.clientY), x2 = Math.max(sx, e.clientX), y2 = Math.max(sy, e.clientY);
     Object.assign(box.style, { left: x1 + 'px', top: y1 + 'px', width: x2 - x1 + 'px', height: y2 - y1 + 'px' });
     document.querySelectorAll('.tile').forEach((t) => {
+      // Off-screen tiles are not laid out (content-visibility), so their boxes are only a guess.
+      if (t.checkVisibility && !t.checkVisibility({ contentVisibilityAuto: true })) return;
       const r = t.getBoundingClientRect();
       if (r.right < x1 || r.left > x2 || r.bottom < y1 || r.top > y2) return;
       const k = t.dataset.k;
@@ -720,33 +846,56 @@ function render() {
 
   if (view.name === 'albums') return renderAlbums(main);
 
-  const ks = visibleKeys();
+  const ordered = orderedKeys();
+  cur = ordered;
   const unscanned = files.size ? [...files.keys()].filter((k) => { const x = index.items[k]; return !x || (!x.th && (x.err || /\.(hei[cf]|mp4|mov|m4v|3gp)$/i.test(k))); }).length : 0;
   if (listing) setStatus('Updating…');
   else setStatus(files.size.toLocaleString() + ' items' + (unscanned ? ' · ' + unscanned + ' not scanned yet' : ''));
 
   if (view.name === 'album') main.append(h('div', { class: 'sec' }, h('button', { class: 'ibtn', text: '← Albums', onclick: () => { view = { name: 'albums' }; render(); } }), h('button', { class: 'ibtn', text: 'Rename', onclick: renameAlbum }), h('button', { class: 'ibtn', text: 'Delete album', onclick: deleteAlbum })));
   if (view.name === 'trash') main.append(h('div', { class: 'empty', style: 'padding:14px 16px;text-align:left' }, 'Photos in Trash are hidden. Use Delete forever to remove them permanently.'));
-  if (!ks.length) { main.append(h('div', { class: 'empty', text: view.name === 'photos' ? 'Nothing here yet. Use Upload, or Scan new photos from the ⋯ menu.' : view.name === 'hq' ? 'Nothing here yet. Choose Original in the size menu, then Upload.' : 'Nothing here.' })); return; }
+  if (!ordered.length) { main.append(h('div', { class: 'empty', text: view.name === 'photos' ? 'Nothing here yet. Use Upload, or Scan new photos from the ⋯ menu.' : view.name === 'hq' ? 'Nothing here yet. Choose Original in the size menu, then Upload.' : 'Nothing here.' })); return; }
 
-  const un = ks.filter((k) => !index.items[k]);
-  const ix = ks.filter((k) => index.items[k]).sort(sorter);
-
+  let u = 0;
+  while (u < ordered.length && !index.items[ordered[u]]) u++;
+  const un = ordered.slice(0, u);
+  const ix = ordered.slice(u);
+  const widthBefore = document.documentElement.clientWidth;
+  const frag = document.createDocumentFragment();
+  let block = null;
+  const closeBlock = () => { if (block) { sizeDay(block.day, block.n); block = null; } };
+  const openBlock = (sec) => {
+    closeBlock();
+    const day = h('div', { class: 'day' });
+    const grid = h('div', { class: 'grid' });
+    day.append(sec, grid);
+    frag.append(day);
+    block = { day, grid, n: 0 };
+  };
+  const addTile = (k) => {
+    const tl = tile(k);
+    if (sortMode === 'big' || sortMode === 'small') { const mb = (index.items[k].s || 0) / 1048576; tl.append(h('span', { text: mb >= 1 ? mb.toFixed(1) + ' MB' : Math.round(mb * 1024) + ' KB', style: 'position:absolute;right:3px;bottom:3px;background:rgba(0,0,0,.65);color:#fff;font-size:11px;padding:1px 4px;border-radius:4px;pointer-events:none' })); }
+    block.grid.append(tl);
+    block.n++;
+  };
   if (un.length) {
-    main.append(h('div', { class: 'sec' }, 'Not scanned yet', h('small', { text: un.length + ' · ' }), h('button', { class: 'ibtn', text: 'Scan now', onclick: () => scan() })));
-    const g = h('div', { class: 'grid' }); un.forEach((k) => { cur.push(k); g.append(tile(k)); }); main.append(g);
+    openBlock(h('div', { class: 'sec' }, 'Not scanned yet', h('small', { text: un.length + ' · ' }), h('button', { class: 'ibtn', text: 'Scan now', onclick: () => scan() })));
+    for (const k of un) addTile(k);
   }
-  let lastDay = null, grid = null;
   const byDate = sortMode === 'new' || sortMode === 'old';
+  let lastDay = null, sorted = false;
   for (const k of ix) {
     if (byDate) {
       const dk = dayKey(index.items[k].t);
-      if (dk !== lastDay) { lastDay = dk; main.append(h('div', { class: 'sec', text: fmtDay(index.items[k].t) })); grid = h('div', { class: 'grid' }); main.append(grid); }
-    } else if (!grid) { main.append(h('div', { class: 'sec', text: SORTS[sortMode] })); grid = h('div', { class: 'grid' }); main.append(grid); }
-    cur.push(k);
-    const tl = tile(k);
-    if (sortMode === 'big' || sortMode === 'small') { const mb = (index.items[k].s || 0) / 1048576; tl.append(h('span', { text: mb >= 1 ? mb.toFixed(1) + ' MB' : Math.round(mb * 1024) + ' KB', style: 'position:absolute;right:3px;bottom:3px;background:rgba(0,0,0,.65);color:#fff;font-size:11px;padding:1px 4px;border-radius:4px;pointer-events:none' })); }
-    grid.append(tl);
+      if (dk !== lastDay) { lastDay = dk; openBlock(h('div', { class: 'sec', text: fmtDay(index.items[k].t) })); }
+    } else if (!sorted) { sorted = true; openBlock(h('div', { class: 'sec', text: SORTS[sortMode] })); }
+    addTile(k);
+  }
+  closeBlock();
+  main.append(frag);
+  if (document.documentElement.clientWidth !== widthBefore) {
+    gridMetric = null;
+    document.querySelectorAll('#main .day').forEach((d) => sizeDay(d, +d.dataset.n || 1));
   }
 }
 
@@ -1191,6 +1340,7 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden) refr
 window.addEventListener('focus', () => refreshState(true));
 window.addEventListener('pageshow', () => refreshState(true));
 setInterval(() => { if (!document.hidden) refreshState(true); }, 120000);
+window.addEventListener('resize', () => { gridMetric = null; document.querySelectorAll('#main .day').forEach((d) => sizeDay(d, +d.dataset.n || 1)); });
 
 if (token) start();
 </script>
