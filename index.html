@@ -7,7 +7,7 @@
 <link rel="apple-touch-icon" href="apple-touch-icon.png?v=1">
 <meta name="apple-mobile-web-app-title" content="PhotosApp">
 <title>Photos</title>
-<!-- site-ver 2026-12-12.2: Skip drawing photos that are off screen, and don't rebuild the page when a background update doesn't change this screen -->
+<!-- site-ver 2026-12-12.3: Only keep the photos near the screen in the page, so opening, sorting, and selecting stay quick -->
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='22' fill='%231a73e8'/%3E%3Ccircle cx='50' cy='50' r='22' fill='none' stroke='white' stroke-width='9'/%3E%3C/svg%3E">
 <style>
 :root{--bg:#f6f7f9;--panel:#ffffff;--line:#dde1e7;--text:#1f2328;--mute:#5f6772;--accent:#1a73e8;--danger:#d93025;--tile:#e9ecf1;--hover:#eef0f4;--safe-b:env(safe-area-inset-bottom,0px);--safe-t:env(safe-area-inset-top,0px)}
@@ -41,7 +41,6 @@ main{padding:0 0 calc(90px + var(--safe-b))}
 .sec{padding:14px 12px 6px;font-weight:600;display:flex;align-items:center;gap:10px}
 .sec small{color:var(--mute);font-weight:400}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(108px,1fr));gap:3px;padding:0 3px}
-.day{content-visibility:auto;contain-intrinsic-size:auto 320px auto 280px}
 .tile{position:relative;aspect-ratio:1;background:var(--tile);overflow:hidden;cursor:pointer;content-visibility:auto;contain-intrinsic-size:auto var(--tile,112px) auto var(--tile,112px)}
 .tile img{width:100%;height:100%;object-fit:cover;display:block}
 .tile .ph{position:absolute;inset:0;display:grid;place-items:center;color:var(--mute);font-size:12px;text-align:center;padding:6px;word-break:break-all}
@@ -139,7 +138,7 @@ main{padding:0 0 calc(90px + var(--safe-b))}
 // ====== settings ======
 // Address of your Cloudflare Worker (see README). Change if you move the Worker to a different address.
 const API = 'https://photos-api.hafezban.workers.dev';
-const SITE_VER = '2026-12-12.2';
+const SITE_VER = '2026-12-12.3';
 
 const IMG_RE = /\.(jpe?g|png|gif|webp|heic|heif|avif|bmp|tiff?)$/i;
 const VID_RE = /\.(mp4|mov|m4v|webm|3gp|avi|mkv)$/i;
@@ -428,7 +427,8 @@ function renderQuiet() {
   const y = sc.scrollTop;
   render();
   sc.scrollTop = y;
-  requestAnimationFrame(() => { sc.scrollTop = y; });
+  if (vroot) mountWindow();
+  requestAnimationFrame(() => { sc.scrollTop = y; if (vroot) mountWindow(); });
 }
 function flushDeferred() {
   if (!deferPaint || uiBusy()) return;
@@ -548,6 +548,38 @@ async function listAll(gen, progress) {
   }
   return out;
 }
+function sameFiles(a, b) {
+  if (!a || !b || a.size !== b.size) return false;
+  for (const [k, f] of a) {
+    const g = b.get(k);
+    if (!g || g.s !== f.s || g.m !== f.m) return false;
+  }
+  return true;
+}
+function sameMeta(x, y) {
+  if (!x || !y) return !x && !y;
+  return x.t === y.t && x.s === y.s && x.v === y.v && x.th === y.th && x.err === y.err;
+}
+function sameIndex(a, b) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  const ai = a.items || {}, bi = b.items || {};
+  const ak = Object.keys(ai);
+  if (ak.length !== Object.keys(bi).length) return false;
+  for (const k of ak) if (!sameMeta(ai[k], bi[k])) return false;
+  return true;
+}
+function sameState(a, b) {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+function libraryStatus() {
+  if (view.name === 'albums') { setStatus(listing ? 'Updating…' : ''); return; }
+  if (listing) { setStatus('Updating…'); return; }
+  const unscanned = files.size ? [...files.keys()].filter((k) => { const x = index.items[k]; return !x || (!x.th && (x.err || /\.(hei[cf]|mp4|mov|m4v|3gp)$/i.test(k))); }).length : 0;
+  setStatus(files.size.toLocaleString() + ' items' + (unscanned ? ' · ' + unscanned + ' not scanned yet' : ''));
+}
 async function start() {
   if (deleting || scanning) { toast('Wait until the current operation finishes'); return; }
   const gen = ++startGen;
@@ -559,8 +591,13 @@ async function start() {
   try {
     const cached = await readCache();
     if (gen !== startGen) return;
-    if (cached) { adoptCache(cached); showed = true; render(); }
-    else setStatus('Loading…');
+    let shownFiles = null, shownIndex = null, shownState = null;
+    if (cached) {
+      adoptCache(cached);
+      showed = true;
+      render();
+      shownFiles = files; shownIndex = index; shownState = state;
+    } else setStatus('Loading…');
     const listP = listAll(gen, !showed).then((list) => ({ list })).catch((e) => ({ e }));
     const idxP = loadJson('_index/index.json', { v: 1, items: {} }, true);
     const stP = loadJson('_index/state.json', { trash: {}, fav: {}, albums: {} }, true);
@@ -575,15 +612,21 @@ async function start() {
     const got = await listP;
     if (gen !== startGen) return;
     listing = false;
+    if (!jsonBlocked) ensureBase();
     if (got.e) {
-      if (showed) renderQuiet();
+      const metaSame = showed && sameIndex(shownIndex, index) && sameState(shownState, state);
+      if (showed && !metaSame) renderQuiet();
       setStatus('Error: ' + got.e.message);
       return;
     }
     takeList(got.list);
-    await persistCache();
     if (gen !== startGen) return;
-    renderQuiet();
+    const unchanged = showed && sameFiles(shownFiles, files) && sameIndex(shownIndex, index) && sameState(shownState, state);
+    if (!unchanged) {
+      await persistCache();
+      if (gen !== startGen) return;
+      renderQuiet();
+    } else libraryStatus();
     if (pendingOps.length && !jsonBlocked) saveState();
     if (jsonBlocked) setStatus('Could not load the latest library. Try Refresh before changing anything.');
   } catch (e) {
@@ -619,18 +662,7 @@ function orderedKeys(st) {
   ix.sort(sorter);
   return un.concat(ix);
 }
-let gridMetric = null, gridMetricW = -1, headerPx = 0;
-function headerHeight() {
-  if (headerPx) return headerPx;
-  const sec = document.createElement('div');
-  sec.className = 'sec';
-  sec.style.visibility = 'hidden';
-  sec.textContent = 'Wed 12 Dec 2026';
-  document.body.append(sec);
-  headerPx = sec.offsetHeight || 41;
-  sec.remove();
-  return headerPx;
-}
+let gridMetric = null, gridMetricW = -1;
 function gridMetrics() {
   const w = document.documentElement.clientWidth || 360;
   if (gridMetric && gridMetricW === w) return gridMetric;
@@ -639,17 +671,8 @@ function gridMetrics() {
   const inner = Math.max(min, w - pad);
   const cols = Math.max(1, Math.floor((inner + gap) / (min + gap)));
   const cell = (inner - (cols - 1) * gap) / cols;
-  gridMetric = { cols, cell, gap, inner, head: headerHeight(), rowH: cell + gap };
+  gridMetric = { cols, cell, gap, inner, rowH: cell + gap };
   return gridMetric;
-}
-function sizeDay(day, n) {
-  const m = gridMetrics();
-  const rows = Math.max(1, Math.ceil((n || 1) / m.cols));
-  const gridH = rows * m.cell + Math.max(0, rows - 1) * m.gap;
-  const height = Math.round(m.head + gridH);
-  day.style.containIntrinsicSize = 'auto ' + Math.round(m.inner) + 'px auto ' + height + 'px';
-  day.style.setProperty('--tile', m.cell + 'px');
-  day.dataset.n = String(n);
 }
 function sameKeys(a, b) {
   if (a.length !== b.length) return false;
@@ -686,6 +709,10 @@ function paintFav(el, k) {
 }
 function paintFavKeys(keys) {
   if (!keys.length) return;
+  if (vtiled.size || vpool.size) {
+    for (const k of keys) paintFav(vtiled.get(k) || vpool.get(k), k);
+    return;
+  }
   const want = new Set(keys);
   document.querySelectorAll('#main .tile').forEach((el) => { if (want.has(el.dataset.k)) paintFav(el, el.dataset.k); });
 }
@@ -719,7 +746,7 @@ function syncView(prev) {
     paintFavKeys(favs);
     return;
   }
-  if (!after.length || !onlyRemovals(before, after)) { renderQuiet(); return; }
+  if (vroot || !after.length || !onlyRemovals(before, after)) { renderQuiet(); return; }
   const keep = new Set(after);
   const gone = [];
   for (const k of before) if (!keep.has(k)) gone.push(k);
@@ -737,7 +764,8 @@ function tile(k) {
   if (m && m.th) {
     const img = h('img', { alt: '', draggable: 'false' }); img.dataset.k = k;
     img.addEventListener('error', () => { img.replaceWith(h('div', { class: 'ph', text: k.split('/').pop() })); });
-    t.append(img); observer.observe(img);
+    t.append(img);
+    if (vroot) loadThumb(img); else observer.observe(img);
   } else t.append(h('div', { class: 'ph', text: (VID_RE.test(k) ? '🎬 ' : '🖼 ') + k.split('/').pop() }));
   if (VID_RE.test(k)) t.append(h('span', { class: 'vid', text: '▶' }));
   if (state.fav[k]) t.append(h('span', { class: 'fav', text: '★' }));
@@ -765,17 +793,22 @@ function tile(k) {
     if (!box) { box = document.createElement('div'); box.style.cssText = 'position:fixed;border:1px solid #4af;background:rgba(68,170,255,.2);z-index:50;pointer-events:none'; document.body.append(box); }
     const x1 = Math.min(sx, e.clientX), y1 = Math.min(sy, e.clientY), x2 = Math.max(sx, e.clientX), y2 = Math.max(sy, e.clientY);
     Object.assign(box.style, { left: x1 + 'px', top: y1 + 'px', width: x2 - x1 + 'px', height: y2 - y1 + 'px' });
-    document.querySelectorAll('.tile').forEach((t) => {
-      // Off-screen tiles are not laid out (content-visibility), so their boxes are only a guess.
-      if (t.checkVisibility && !t.checkVisibility({ contentVisibilityAuto: true })) return;
-      const r = t.getBoundingClientRect();
-      if (r.right < x1 || r.left > x2 || r.bottom < y1 || r.top > y2) return;
-      const k = t.dataset.k;
-      if (mode !== selected.has(k)) { if (mode) selected.add(k); else selected.delete(k); t.classList.toggle('sel', mode); }
-    });
-    updateSelBar();
     const sc = document.scrollingElement;
+    const applyHits = () => {
+      let changed = false;
+      for (const k of keysInClientRect(x1, y1, x2, y2)) {
+        if (mode === selected.has(k)) continue;
+        if (mode) selected.add(k); else selected.delete(k);
+        const el = vtiled.get(k);
+        if (el) el.classList.toggle('sel', mode);
+        changed = true;
+      }
+      if (changed) updateSelBar();
+    };
+    applyHits();
+    const before = sc.scrollTop;
     if (e.clientY > innerHeight - 50) sc.scrollBy(0, 24); else if (e.clientY < 90) sc.scrollBy(0, -24);
+    if (sc.scrollTop !== before) { mountWindow(); applyHits(); }
   });
   document.addEventListener('mouseup', () => {
     if (!down) return; down = false;
@@ -787,22 +820,30 @@ function tile(k) {
 
 // ====== drag-select (touch: long-press, then slide) ======
 (function () {
-  let timer = null, active = false, anchor = -1, pa = 0, pb = 0, last = -1, mode = true, tiles = [], orig = new Map(), sx = 0, sy = 0, py = 0, px = 0, tick = null;
+  let timer = null, active = false, anchor = -1, pa = 0, pb = 0, last = -1, mode = true, orig = new Map(), sx = 0, sy = 0, py = 0, px = 0, tick = null;
   document.head.append(Object.assign(document.createElement('style'), { textContent: '.selecting .tile{-webkit-touch-callout:none;-webkit-user-select:none;user-select:none}' }));
-  const set = (t, v) => { const k = t.dataset.k; if (v) selected.add(k); else selected.delete(k); t.classList.toggle('sel', v); };
+  const setKey = (k, v) => { if (!k) return; if (v) selected.add(k); else selected.delete(k); const el = vtiled.get(k); if (el) el.classList.toggle('sel', !!v); };
   function apply(idx) {
     const a = Math.min(anchor, idx), b = Math.max(anchor, idx), lo = Math.min(a, pa), hi = Math.max(b, pb);
-    for (let i = lo; i <= hi; i++) { const t = tiles[i]; if (!t) continue; const k = t.dataset.k; if (!orig.has(k)) orig.set(k, selected.has(k)); set(t, (i >= a && i <= b) ? mode : orig.get(k)); }
+    for (let i = lo; i <= hi; i++) { const k = cur[i]; if (!k) continue; if (!orig.has(k)) orig.set(k, selected.has(k)); setKey(k, (i >= a && i <= b) ? mode : orig.get(k)); }
     pa = a; pb = b; updateSelBar();
   }
-  function pick() { const el = document.elementFromPoint(px, py); const t = el && el.closest && el.closest('.tile'); if (t) { const i = tiles.indexOf(t); if (i >= 0 && i !== last) { last = i; apply(i); } } }
+  function pick() {
+    mountWindow();
+    const el = document.elementFromPoint(px, py);
+    const t = el && el.closest && el.closest('.tile');
+    if (!t) return;
+    const i = vkeyIndex.get(t.dataset.k);
+    if (i == null || i === last) return;
+    last = i; apply(i);
+  }
   function stop() { clearTimeout(timer); timer = null; if (tick) { clearInterval(tick); tick = null; } if (active) { active = false; const kill = (ev) => { ev.stopPropagation(); ev.preventDefault(); }; window.addEventListener('click', kill, { capture: true, once: true }); setTimeout(() => window.removeEventListener('click', kill, true), 500); } }
   document.addEventListener('touchstart', (e) => {
     stop(); if (!selecting || e.touches.length !== 1) return;
     const t = e.target.closest && e.target.closest('.tile'); if (!t) return;
     sx = px = e.touches[0].clientX; sy = py = e.touches[0].clientY;
     timer = setTimeout(() => {
-      timer = null; tiles = [...document.querySelectorAll('.tile')]; anchor = last = pa = pb = tiles.indexOf(t); if (anchor < 0) return;
+      timer = null; mountWindow(); anchor = last = pa = pb = vkeyIndex.get(t.dataset.k); if (anchor == null || anchor < 0) return;
       mode = !selected.has(t.dataset.k); orig = new Map(); active = true; apply(anchor);
       if (navigator.vibrate) navigator.vibrate(15);
       tick = setInterval(() => { if (py > innerHeight - 100) document.scrollingElement.scrollBy(0, 14); else if (py < 130) document.scrollingElement.scrollBy(0, -14); pick(); }, 16);
@@ -819,12 +860,14 @@ function tile(k) {
 
 let sortMode = (() => { try { return localStorage.getItem('photos_sort') || 'new'; } catch (e) { return 'new'; } })();
 const SORTS = { new: 'Newest first', old: 'Oldest first', big: 'Largest first', small: 'Smallest first', name: 'Name A–Z' };
+const nameCollator = new Intl.Collator(undefined, { numeric: true });
+const fileName = (k) => { const i = k.lastIndexOf('/'); return i < 0 ? k : k.slice(i + 1); };
 function sorter(a, b) {
   const x = index.items[a], y = index.items[b];
   if (sortMode === 'old') return x.t - y.t;
   if (sortMode === 'big') return (y.s || 0) - (x.s || 0);
   if (sortMode === 'small') return (x.s || 0) - (y.s || 0);
-  if (sortMode === 'name') return a.split('/').pop().localeCompare(b.split('/').pop(), undefined, { numeric: true });
+  if (sortMode === 'name') return nameCollator.compare(fileName(a), fileName(b));
   return y.t - x.t;
 }
 (function () {
@@ -833,10 +876,270 @@ function sorter(a, b) {
   el.value = sortMode;
   el.addEventListener('change', () => { sortMode = el.value; try { localStorage.setItem('photos_sort', sortMode); } catch (e) {} render(); });
 })();
+// Only the photos near the screen exist as tiles. Day headings stay with their photos.
+const OVERSCAN = 900;
+const VPOOL_MAX = 900;
+let vroot = null, vsecs = [], vmetrics = null, vpos = new Map(), vtiled = new Map(), vheads = new Map(), vpool = new Map(), vkeyIndex = new Map();
+let vhooked = false, vframe = 0, headerPx = 0, headerScanPx = 0;
+function loadThumb(img) {
+  if (!img || img.dataset.got) return;
+  img.dataset.got = '1';
+  const k = img.dataset.k;
+  signUrl(THUMB(k)).then((u) => { img.src = u; }).catch(() => {});
+}
+function sectionHead(scan) {
+  if (!headerPx || (scan && !headerScanPx)) {
+    const host = document.createElement('div');
+    host.style.cssText = 'position:absolute;visibility:hidden;left:0;top:0;width:100%';
+    const plain = document.createElement('div');
+    plain.className = 'sec';
+    plain.textContent = 'Wed 12 Dec 2026';
+    const busy = document.createElement('div');
+    busy.className = 'sec';
+    busy.textContent = 'Not scanned yet';
+    const btn = document.createElement('button');
+    btn.className = 'ibtn';
+    btn.textContent = 'Scan now';
+    busy.append(btn);
+    host.append(plain, busy);
+    document.body.append(host);
+    headerPx = plain.offsetHeight || 41;
+    headerScanPx = busy.offsetHeight || headerPx;
+    host.remove();
+  }
+  return scan ? headerScanPx : headerPx;
+}
+function poolPut(k, el) {
+  if (!el) return;
+  vpool.delete(k);
+  vpool.set(k, el);
+  while (vpool.size > VPOOL_MAX) vpool.delete(vpool.keys().next().value);
+}
+function poolTake(k) {
+  const el = vpool.get(k);
+  if (!el) return null;
+  vpool.delete(k);
+  return el;
+}
+function releaseMounted() {
+  for (const [k, el] of vtiled) poolPut(k, el);
+  vtiled.clear();
+  vheads.clear();
+  vroot = null;
+  vsecs = [];
+  vpos = new Map();
+}
+function syncTileChrome(el, k) {
+  el.classList.toggle('sel', selected.has(k));
+  paintFav(el, k);
+  let badge = el.querySelector('.sz');
+  const showSz = (sortMode === 'big' || sortMode === 'small') && index.items[k];
+  if (showSz) {
+    const mb = (index.items[k].s || 0) / 1048576;
+    const text = mb >= 1 ? mb.toFixed(1) + ' MB' : Math.round(mb * 1024) + ' KB';
+    if (!badge) el.append(h('span', { class: 'sz', text, style: 'position:absolute;right:3px;bottom:3px;background:rgba(0,0,0,.65);color:#fff;font-size:11px;padding:1px 4px;border-radius:4px;pointer-events:none' }));
+    else badge.textContent = text;
+  } else if (badge) badge.remove();
+}
+function placeTile(el, pos) {
+  el.style.position = 'absolute';
+  el.style.top = pos.top + 'px';
+  el.style.left = pos.left + 'px';
+  el.style.width = pos.w + 'px';
+  el.style.height = pos.h + 'px';
+}
+function layoutVirtual(ordered) {
+  const m = gridMetrics();
+  vmetrics = m;
+  vsecs = [];
+  vpos = new Map();
+  vkeyIndex = new Map();
+  for (let i = 0; i < ordered.length; i++) vkeyIndex.set(ordered[i], i);
+  const groups = [];
+  let u = 0;
+  while (u < ordered.length && !index.items[ordered[u]]) u++;
+  if (u) groups.push({ label: 'Not scanned yet', keys: ordered.slice(0, u), scan: true });
+  const ix = ordered.slice(u);
+  const byDate = sortMode === 'new' || sortMode === 'old';
+  if (!byDate) { if (ix.length) groups.push({ label: SORTS[sortMode], keys: ix, scan: false }); }
+  else {
+    let last = null, keys = null, label = '';
+    for (const k of ix) {
+      const dk = dayKey(index.items[k].t);
+      if (dk !== last) {
+        if (keys) groups.push({ label, keys, scan: false });
+        last = dk; label = fmtDay(index.items[k].t); keys = [];
+      }
+      keys.push(k);
+    }
+    if (keys && keys.length) groups.push({ label, keys, scan: false });
+  }
+  let y = 0;
+  for (const g of groups) {
+    const headH = sectionHead(g.scan);
+    const rows = Math.ceil(g.keys.length / m.cols);
+    const gridH = rows * m.cell + Math.max(0, rows - 1) * m.gap;
+    const sec = { label: g.label, scan: g.scan, keys: g.keys, y, headH, gridY: y + headH, gridH, h: headH + gridH, rows };
+    vsecs.push(sec);
+    for (let i = 0; i < g.keys.length; i++) {
+      const row = Math.floor(i / m.cols), col = i % m.cols;
+      vpos.set(g.keys[i], { top: sec.gridY + row * m.rowH, left: 3 + col * m.rowH, w: m.cell, h: m.cell });
+    }
+    y += sec.h;
+  }
+  return y;
+}
+function mountWindow() {
+  if (!vroot || !vsecs.length || !vmetrics) return;
+  const rect = vroot.getBoundingClientRect();
+  const top = -rect.top - OVERSCAN;
+  const bot = -rect.top + window.innerHeight + OVERSCAN;
+  const m = vmetrics;
+  const need = new Set();
+  const headNeed = new Set();
+  let lo = 0, hi = vsecs.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (vsecs[mid].y + vsecs[mid].h < top) lo = mid + 1;
+    else hi = mid;
+  }
+  for (let i = lo; i < vsecs.length && vsecs[i].y < bot; i++) {
+    const sec = vsecs[i];
+    if (sec.y < bot && sec.y + sec.headH > top) headNeed.add(i);
+    if (sec.gridY >= bot || sec.gridY + sec.gridH <= top) continue;
+    const row0 = Math.max(0, Math.floor((top - sec.gridY) / m.rowH));
+    const row1 = Math.min(sec.rows - 1, Math.ceil((bot - sec.gridY) / m.rowH) - 1);
+    for (let r = row0; r <= row1; r++) {
+      for (let c = 0; c < m.cols; c++) {
+        const idx = r * m.cols + c;
+        if (idx >= sec.keys.length) break;
+        need.add(sec.keys[idx]);
+      }
+    }
+  }
+  for (const [k, el] of vtiled) {
+    if (need.has(k)) continue;
+    el.remove();
+    vtiled.delete(k);
+    poolPut(k, el);
+  }
+  for (const [i, el] of vheads) {
+    if (headNeed.has(i)) continue;
+    el.remove();
+    vheads.delete(i);
+  }
+  for (const i of headNeed) {
+    if (vheads.has(i)) continue;
+    const sec = vsecs[i];
+    const el = sec.scan
+      ? h('div', { class: 'sec' }, 'Not scanned yet', h('small', { text: sec.keys.length + ' · ' }), h('button', { class: 'ibtn', text: 'Scan now', onclick: () => scan() }))
+      : h('div', { class: 'sec', text: sec.label });
+    el.style.position = 'absolute';
+    el.style.left = '0';
+    el.style.right = '0';
+    el.style.top = sec.y + 'px';
+    el.style.height = sec.headH + 'px';
+    vroot.append(el);
+    vheads.set(i, el);
+  }
+  for (const k of need) {
+    if (vtiled.has(k)) continue;
+    const pos = vpos.get(k);
+    if (!pos) continue;
+    const el = poolTake(k) || tile(k);
+    placeTile(el, pos);
+    syncTileChrome(el, k);
+    const img = el.querySelector('img');
+    if (img) loadThumb(img);
+    vroot.append(el);
+    vtiled.set(k, el);
+  }
+}
+function keysInClientRect(x1, y1, x2, y2) {
+  if (!vroot || !vmetrics || !vsecs.length) return [];
+  const r = vroot.getBoundingClientRect();
+  const top = Math.min(y1, y2) - r.top, bot = Math.max(y1, y2) - r.top;
+  const left = Math.min(x1, x2) - r.left, right = Math.max(x1, x2) - r.left;
+  const m = vmetrics;
+  const out = [];
+  let lo = 0, hi = vsecs.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (vsecs[mid].y + vsecs[mid].h < top) lo = mid + 1;
+    else hi = mid;
+  }
+  for (let i = lo; i < vsecs.length && vsecs[i].y < bot; i++) {
+    const sec = vsecs[i];
+    if (sec.gridY >= bot || sec.gridY + sec.gridH <= top) continue;
+    const row0 = Math.max(0, Math.floor((top - sec.gridY) / m.rowH));
+    const row1 = Math.min(sec.rows - 1, Math.floor((bot - sec.gridY) / m.rowH));
+    for (let row = row0; row <= row1; row++) {
+      const tileTop = sec.gridY + row * m.rowH, tileBot = tileTop + m.cell;
+      if (tileBot < top || tileTop > bot) continue;
+      for (let c = 0; c < m.cols; c++) {
+        const tileLeft = 3 + c * m.rowH, tileRight = tileLeft + m.cell;
+        if (tileRight < left || tileLeft > right) continue;
+        const idx = row * m.cols + c;
+        if (idx < sec.keys.length) out.push(sec.keys[idx]);
+      }
+    }
+  }
+  return out;
+}
+function scheduleMount() {
+  if (vframe) return;
+  vframe = requestAnimationFrame(() => { vframe = 0; mountWindow(); });
+}
+function anchorSnapshot() {
+  if (!vroot || !vmetrics) return null;
+  const viewTop = -vroot.getBoundingClientRect().top;
+  const y = viewTop + 90;
+  for (const sec of vsecs) {
+    if (y < sec.gridY || y >= sec.gridY + sec.gridH) continue;
+    const row = Math.max(0, Math.min(sec.rows - 1, Math.floor((y - sec.gridY) / vmetrics.rowH)));
+    const k = sec.keys[row * vmetrics.cols];
+    const p = k && vpos.get(k);
+    if (!p) return null;
+    return { k, delta: p.top - viewTop };
+  }
+  return null;
+}
+function restoreAnchor(snap) {
+  const p = vpos.get(snap.k);
+  if (!p || !vroot) return;
+  const sc = document.scrollingElement || document.documentElement;
+  const rootDoc = vroot.getBoundingClientRect().top + sc.scrollTop;
+  sc.scrollTop = rootDoc + p.top - snap.delta;
+}
+let virtResize = 0;
+function onVirtResize() {
+  gridMetric = null;
+  clearTimeout(virtResize);
+  virtResize = setTimeout(() => {
+    gridMetric = null;
+    if (!vroot || !cur.length || view.name === 'albums') return;
+    const snap = anchorSnapshot();
+    const total = layoutVirtual(cur);
+    vroot.style.height = total + 'px';
+    for (const [k, el] of vtiled) { el.remove(); poolPut(k, el); }
+    vtiled.clear();
+    for (const [, el] of vheads) el.remove();
+    vheads.clear();
+    if (snap) restoreAnchor(snap);
+    mountWindow();
+  }, 80);
+}
+function hookVirt() {
+  if (vhooked) return;
+  vhooked = true;
+  document.addEventListener('scroll', scheduleMount, { passive: true, capture: true });
+  window.addEventListener('resize', onVirtResize);
+}
 function render() {
   ensureBase();
   deferPaint = false;
   observer.disconnect();
+  releaseMounted();
   const main = $('#main'); main.replaceChildren();
   document.querySelectorAll('.tab').forEach((b) => b.classList.toggle('on', b.dataset.v === (view.name === 'album' ? 'albums' : view.name)));
   $('#title').textContent = view.name === 'album' ? view.album : 'Photos';
@@ -844,64 +1147,32 @@ function render() {
   updateSelBar();
   cur = [];
 
-  if (view.name === 'albums') return renderAlbums(main);
+  if (view.name === 'albums') { libraryStatus(); return renderAlbums(main); }
 
   const ordered = orderedKeys();
   cur = ordered;
-  const unscanned = files.size ? [...files.keys()].filter((k) => { const x = index.items[k]; return !x || (!x.th && (x.err || /\.(hei[cf]|mp4|mov|m4v|3gp)$/i.test(k))); }).length : 0;
-  if (listing) setStatus('Updating…');
-  else setStatus(files.size.toLocaleString() + ' items' + (unscanned ? ' · ' + unscanned + ' not scanned yet' : ''));
+  libraryStatus();
 
   if (view.name === 'album') main.append(h('div', { class: 'sec' }, h('button', { class: 'ibtn', text: '← Albums', onclick: () => { view = { name: 'albums' }; render(); } }), h('button', { class: 'ibtn', text: 'Rename', onclick: renameAlbum }), h('button', { class: 'ibtn', text: 'Delete album', onclick: deleteAlbum })));
   if (view.name === 'trash') main.append(h('div', { class: 'empty', style: 'padding:14px 16px;text-align:left' }, 'Photos in Trash are hidden. Use Delete forever to remove them permanently.'));
   if (!ordered.length) { main.append(h('div', { class: 'empty', text: view.name === 'photos' ? 'Nothing here yet. Use Upload, or Scan new photos from the ⋯ menu.' : view.name === 'hq' ? 'Nothing here yet. Choose Original in the size menu, then Upload.' : 'Nothing here.' })); return; }
 
-  let u = 0;
-  while (u < ordered.length && !index.items[ordered[u]]) u++;
-  const un = ordered.slice(0, u);
-  const ix = ordered.slice(u);
   const widthBefore = document.documentElement.clientWidth;
-  const frag = document.createDocumentFragment();
-  let block = null;
-  const closeBlock = () => { if (block) { sizeDay(block.day, block.n); block = null; } };
-  const openBlock = (sec) => {
-    closeBlock();
-    const day = h('div', { class: 'day' });
-    const grid = h('div', { class: 'grid' });
-    day.append(sec, grid);
-    frag.append(day);
-    block = { day, grid, n: 0 };
-  };
-  const addTile = (k) => {
-    const tl = tile(k);
-    if (sortMode === 'big' || sortMode === 'small') { const mb = (index.items[k].s || 0) / 1048576; tl.append(h('span', { text: mb >= 1 ? mb.toFixed(1) + ' MB' : Math.round(mb * 1024) + ' KB', style: 'position:absolute;right:3px;bottom:3px;background:rgba(0,0,0,.65);color:#fff;font-size:11px;padding:1px 4px;border-radius:4px;pointer-events:none' })); }
-    block.grid.append(tl);
-    block.n++;
-  };
-  if (un.length) {
-    openBlock(h('div', { class: 'sec' }, 'Not scanned yet', h('small', { text: un.length + ' · ' }), h('button', { class: 'ibtn', text: 'Scan now', onclick: () => scan() })));
-    for (const k of un) addTile(k);
-  }
-  const byDate = sortMode === 'new' || sortMode === 'old';
-  let lastDay = null, sorted = false;
-  for (const k of ix) {
-    if (byDate) {
-      const dk = dayKey(index.items[k].t);
-      if (dk !== lastDay) { lastDay = dk; openBlock(h('div', { class: 'sec', text: fmtDay(index.items[k].t) })); }
-    } else if (!sorted) { sorted = true; openBlock(h('div', { class: 'sec', text: SORTS[sortMode] })); }
-    addTile(k);
-  }
-  closeBlock();
-  main.append(frag);
+  let total = layoutVirtual(ordered);
+  vroot = h('div', { id: 'vport' });
+  vroot.style.position = 'relative';
+  vroot.style.height = total + 'px';
+  main.append(vroot);
   if (document.documentElement.clientWidth !== widthBefore) {
     gridMetric = null;
-    document.querySelectorAll('#main .day').forEach((d) => sizeDay(d, +d.dataset.n || 1));
+    total = layoutVirtual(ordered);
+    vroot.style.height = total + 'px';
   }
+  mountWindow();
+  hookVirt();
 }
 
 function renderAlbums(main) {
-  if (listing) setStatus('Updating…');
-  else setStatus('');
   const names = Object.keys(state.albums);
   main.append(h('div', { class: 'sec' }, h('button', { class: 'ibtn', text: '＋ New album', onclick: async () => { const n = (prompt('Album name') || '').trim(); if (!n) return; if (!(await whenWritable())) return; if (!state.albums[n]) { state.albums[n] = []; noteOp({ op: 'albumCreate', name: n }); saveState(); render(); } } })));
   if (!names.length) { main.append(h('div', { class: 'empty', text: 'No albums yet. Select photos and choose "Album".' })); return; }
@@ -930,19 +1201,29 @@ async function deleteAlbum() {
 }
 
 // ====== selection ======
-function setSelecting(on) { selecting = on; if (!on) { selected.clear(); selAnchor = null; } $('#main').classList.toggle('selecting', on); $('#bSelect').textContent = on ? 'Done' : 'Select'; document.querySelectorAll('.tile.sel').forEach((t) => !on && t.classList.remove('sel')); updateSelBar(); if (!on) flushDeferred(); }
-function toggleSel(k, el) { if (selected.has(k)) selected.delete(k); else selected.add(k); el.classList.toggle('sel', selected.has(k)); selAnchor = k; updateSelBar(); }
+function indexOfKey(k) { const i = vkeyIndex.get(k); return i == null ? cur.indexOf(k) : i; }
+function paintMounted() { for (const [k, el] of vtiled) el.classList.toggle('sel', selected.has(k)); }
+function setSelecting(on) {
+  selecting = on;
+  if (!on) { selected.clear(); selAnchor = null; for (const el of vpool.values()) el.classList.remove('sel'); }
+  $('#main').classList.toggle('selecting', on);
+  $('#bSelect').textContent = on ? 'Done' : 'Select';
+  paintMounted();
+  updateSelBar();
+  if (!on) flushDeferred();
+}
+function toggleSel(k, el) { if (selected.has(k)) selected.delete(k); else selected.add(k); if (el) el.classList.toggle('sel', selected.has(k)); selAnchor = k; updateSelBar(); }
 function onTileClick(e, k, el, chk) {
   if (e.shiftKey) { e.preventDefault(); selectRange(k); return; }
   if (chk && !selecting) setSelecting(true);
-  if (chk || selecting) toggleSel(k, el); else openLb(cur.indexOf(k));
+  if (chk || selecting) toggleSel(k, el); else openLb(indexOfKey(k));
 }
 function selectRange(k) {
   if (!selecting) setSelecting(true);
-  const a = selAnchor == null ? -1 : cur.indexOf(selAnchor), b = cur.indexOf(k);
+  const a = selAnchor == null ? -1 : indexOfKey(selAnchor), b = indexOfKey(k);
   if (a < 0 || b < 0) { selected.add(k); selAnchor = k; }
   else for (let i = Math.min(a, b), n = Math.max(a, b); i <= n; i++) selected.add(cur[i]);
-  document.querySelectorAll('#main .tile').forEach((t) => t.classList.toggle('sel', selected.has(t.dataset.k)));
+  paintMounted();
   updateSelBar();
 }
 function updateSelBar() {
@@ -950,7 +1231,7 @@ function updateSelBar() {
   const inTrash = view.name === 'trash';
   const parts = [
     h('span', { class: 'n', text: selected.size + ' selected' }),
-    h('button', { class: 'ibtn', text: 'Select all', onclick: () => { cur.forEach((k) => selected.add(k)); document.querySelectorAll('.tile').forEach((t) => t.classList.add('sel')); updateSelBar(); } }),
+    h('button', { class: 'ibtn', text: 'Select all', onclick: () => { for (const k of cur) selected.add(k); paintMounted(); updateSelBar(); } }),
     inTrash ? null : h('button', { class: 'ibtn', text: '★', onclick: () => act('fav') }),
     inTrash ? null : h('button', { class: 'ibtn', text: 'Album', onclick: () => act('album') }),
     h('button', { class: 'ibtn', text: inTrash ? 'Restore' : '🗑 Trash', onclick: () => act(inTrash ? 'restore' : 'trash') }),
@@ -1340,7 +1621,6 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden) refr
 window.addEventListener('focus', () => refreshState(true));
 window.addEventListener('pageshow', () => refreshState(true));
 setInterval(() => { if (!document.hidden) refreshState(true); }, 120000);
-window.addEventListener('resize', () => { gridMetric = null; document.querySelectorAll('#main .day').forEach((d) => sizeDay(d, +d.dataset.n || 1)); });
 
 if (token) start();
 </script>
