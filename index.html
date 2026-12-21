@@ -7,7 +7,7 @@
 <link rel="apple-touch-icon" href="apple-touch-icon.png?v=1">
 <meta name="apple-mobile-web-app-title" content="PhotosApp">
 <title>Photos</title>
-<!-- site-ver 2026-12-13.1: Software tab for installers and other files, kept out of the photo library -->
+<!-- site-ver 2026-12-21.1: Call the photos API at photos-api.snaplog.online so the site works from mainland China -->
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='22' fill='%231a73e8'/%3E%3Ccircle cx='50' cy='50' r='22' fill='none' stroke='white' stroke-width='9'/%3E%3C/svg%3E">
 <style>
 :root{--bg:#f6f7f9;--panel:#ffffff;--line:#dde1e7;--text:#1f2328;--mute:#5f6772;--accent:#1a73e8;--danger:#d93025;--tile:#e9ecf1;--hover:#eef0f4;--safe-b:env(safe-area-inset-bottom,0px);--safe-t:env(safe-area-inset-top,0px)}
@@ -145,8 +145,8 @@ main{padding:0 0 calc(90px + var(--safe-b))}
 'use strict';
 // ====== settings ======
 // Address of your Cloudflare Worker (see README). Change if you move the Worker to a different address.
-const API = 'https://photos-api.hafezban.workers.dev';
-const SITE_VER = '2026-12-13.1';
+const API = 'https://photos-api.snaplog.online';
+const SITE_VER = '2026-12-21.1';
 const SOFT_PREFIX = 'Software/';
 
 const IMG_RE = /\.(jpe?g|png|gif|webp|heic|heif|avif|bmp|tiff?)$/i;
