@@ -7,7 +7,7 @@
 <link rel="apple-touch-icon" href="apple-touch-icon.png?v=1">
 <meta name="apple-mobile-web-app-title" content="PhotosApp">
 <title>Photos</title>
-<!-- site-ver 2026-12-21.1: Call the photos API at photos-api.snaplog.online so the site works from mainland China -->
+<!-- site-ver 2026-12-24.1: Add a read-only DJI tab for photos and videos in the dji-test bucket -->
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='22' fill='%231a73e8'/%3E%3Ccircle cx='50' cy='50' r='22' fill='none' stroke='white' stroke-width='9'/%3E%3C/svg%3E">
 <style>
 :root{--bg:#f6f7f9;--panel:#ffffff;--line:#dde1e7;--text:#1f2328;--mute:#5f6772;--accent:#1a73e8;--danger:#d93025;--tile:#e9ecf1;--hover:#eef0f4;--safe-b:env(safe-area-inset-bottom,0px);--safe-t:env(safe-area-inset-top,0px)}
@@ -80,6 +80,12 @@ main{padding:0 0 calc(90px + var(--safe-b))}
 .soft-row .nm{flex:1 1 180px;font-weight:600;word-break:break-word}
 .soft-row .meta{flex:1 1 160px;color:var(--mute);font-size:13px}
 .soft-row .acts{display:flex;gap:8px;flex:none}
+.dji-bar{display:flex;gap:6px;flex-wrap:wrap;align-items:center;padding:10px 12px 4px}
+.dji-bar .ibtn.on{border-color:var(--accent);color:var(--accent);font-weight:600}
+.tile video{width:100%;height:100%;object-fit:cover;display:block;background:#111}
+.tile .fold,.tile .meta{position:absolute;left:6px;background:rgba(0,0,0,.62);color:#fff;border-radius:6px;padding:1px 6px;font-size:11px;max-width:calc(100% - 12px);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.tile .fold{top:6px}
+.tile .meta{left:6px;bottom:6px;right:auto}
 #toast{position:fixed;left:50%;bottom:calc(80px + var(--safe-b));transform:translateX(-50%);background:#2b3040;color:#fff;padding:10px 16px;border-radius:10px;z-index:90;max-width:90%}
 @media(max-width:520px){.row{flex-wrap:wrap;row-gap:6px}.row h1{flex:1 1 auto}#title{order:1}#bSelect{order:2}#bUpload{order:3}#bMenu{order:4}#sortSel,#sizeSel{order:5;flex:1 1 42%;min-width:0;max-width:none!important}}
 </style>
@@ -106,6 +112,7 @@ main{padding:0 0 calc(90px + var(--safe-b))}
       <button class="ibtn" id="bMenu" aria-label="More">⋯</button>
     </div>
     <div class="tabs" id="tabs">
+      <button class="tab" data-v="dji">DJI</button>
       <button class="tab" data-v="photos">Photos</button>
       <button class="tab" data-v="hq">High Quality</button>
       <button class="tab" data-v="fav">Favourites</button>
@@ -133,6 +140,7 @@ main{padding:0 0 calc(90px + var(--safe-b))}
   <div class="bot">
     <button class="ibtn" id="lbFav">☆ Favourite</button>
     <button class="ibtn" id="lbAlbum">＋ Album</button>
+    <button class="ibtn" id="lbQual" hidden>Full quality</button>
     <button class="ibtn" id="lbDl">⬇ Download</button>
     <button class="ibtn" id="lbTrash">🗑 Trash</button>
   </div>
@@ -146,7 +154,7 @@ main{padding:0 0 calc(90px + var(--safe-b))}
 // ====== settings ======
 // Address of your Cloudflare Worker (see README). Change if you move the Worker to a different address.
 const API = 'https://photos-api.snaplog.online';
-const SITE_VER = '2026-12-21.1';
+const SITE_VER = '2026-12-24.1';
 const SOFT_PREFIX = 'Software/';
 
 const IMG_RE = /\.(jpe?g|png|gif|webp|heic|heif|avif|bmp|tiff?)$/i;
@@ -247,7 +255,7 @@ async function saveJson(key, obj, epoch) {
 let files = new Map();                 // key -> {k, s, m}
 let index = { v: 1, items: {} };       // key -> {t, s, v, th}
 let state = { trash: {}, fav: {}, albums: {} };
-let view = { name: 'photos', album: null };
+let view = { name: 'dji', album: null };
 let cur = [];                          // keys in the order shown (for the viewer)
 let selecting = false;
 let selAnchor = null;                 // key of the last normal click; shift-click selects from here
@@ -388,10 +396,11 @@ $('#lf').addEventListener('submit', async (e) => {
     const j = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(r.status === 401 ? 'Wrong password' : j.error || 'Could not reach the server');
     token = j.token; store.set('photos_token', token); $('#pw').value = '';
+    view = { name: 'dji', album: null };
     start();
   } catch (err) { $('#err').textContent = err.message; }
 });
-function logout() { store.del('photos_token'); token = null; $('#app').hidden = true; $('#lb').hidden = true; $('#login').hidden = false; }
+function logout() { store.del('photos_token'); token = null; view = { name: 'dji', album: null }; $('#app').hidden = true; $('#lb').hidden = true; $('#login').hidden = false; }
 
 // ====== loading ======
 // Writes wait until index.json and state.json have been read from B2. Until then the
@@ -609,7 +618,7 @@ function sameState(a, b) {
   return JSON.stringify(a) === JSON.stringify(b);
 }
 function libraryStatus() {
-  if (view.name === 'software' || softUploading) return;
+  if (view.name === 'software' || view.name === 'dji' || softUploading) return;
   if (view.name === 'albums') { setStatus(listing ? 'Updating…' : ''); return; }
   if (listing) { setStatus('Updating…'); return; }
   const unscanned = files.size ? [...files.keys()].filter((k) => { const x = index.items[k]; return !x || (!x.th && (x.err || /\.(hei[cf]|mp4|mov|m4v|3gp)$/i.test(k))); }).length : 0;
@@ -766,7 +775,7 @@ function removeTiles(dropKeys) {
 // A server refresh often changes Trash, favourites, or albums the current screen does not show.
 // Update the tiles that actually changed instead of rebuilding every photo.
 function syncView(prev) {
-  if (!prev || $('#app').hidden || view.name === 'software') return;
+  if (!prev || $('#app').hidden || view.name === 'software' || view.name === 'dji') return;
   if (uiBusy()) { deferPaint = true; return; }
   if (deferPaint) { renderQuiet(); return; }
   if (view.name === 'albums') {
@@ -1187,18 +1196,21 @@ function render() {
   releaseMounted();
   const main = $('#main'); main.replaceChildren();
   const soft = view.name === 'software';
+  const dji = view.name === 'dji';
   document.querySelectorAll('.tab').forEach((b) => b.classList.toggle('on', b.dataset.v === (view.name === 'album' ? 'albums' : view.name)));
   scrollActiveTab();
   $('#sortSel').hidden = soft;
-  $('#bSelect').hidden = soft;
-  $('#sizeSel').hidden = soft;
-  $('#mScan').hidden = soft;
-  $('#title').textContent = soft ? 'Software' : (view.name === 'album' ? view.album : 'Photos');
-  document.title = soft ? 'Software' : 'Photos';
-  main.classList.toggle('selecting', selecting && !soft);
-  if (soft) $('#selbar').hidden = true;
+  $('#bSelect').hidden = soft || dji;
+  $('#sizeSel').hidden = soft || dji;
+  $('#bUpload').hidden = dji;
+  $('#mScan').hidden = soft || dji;
+  $('#title').textContent = dji ? 'DJI' : (soft ? 'Software' : (view.name === 'album' ? view.album : 'Photos'));
+  document.title = dji ? 'DJI' : (soft ? 'Software' : 'Photos');
+  main.classList.toggle('selecting', selecting && !soft && !dji);
+  if (soft || dji) $('#selbar').hidden = true;
   else updateSelBar();
   cur = [];
+  if (dji) return renderDji(main);
   if (soft) return renderSoftware(main);
 
   if (view.name === 'albums') { libraryStatus(); return renderAlbums(main); }
@@ -1440,6 +1452,7 @@ async function deleteForever(keys) {
   }
 }
 async function act(what) {
+  if (view.name === 'dji') return;
   const ks = [...selected]; if (!ks.length) return toast('Select some photos first');
   const favOn = !ks.every((k) => state.fav[k]);
   if (!(await whenWritable())) return;
@@ -1469,10 +1482,12 @@ async function addToAlbum(keys) {
 
 // ====== viewer ======
 let lbIdx = -1, lbTok = 0;
-function openLb(i) { if (i < 0) return; lbIdx = i; $('#lb').hidden = false; showLb(); }
-function closeLb() { $('#lb').hidden = true; $('#stage').replaceChildren(); lbIdx = -1; flushDeferred(); }
+function openLb(i) { if (i < 0) return; lbIdx = i; djiPlayFull = false; djiPlayTime = 0; $('#lb').hidden = false; showLb(); }
+function closeLb() { $('#lb').hidden = true; $('#stage').replaceChildren(); lbIdx = -1; djiPlayFull = false; djiPlayTime = 0; flushDeferred(); }
 async function showLb() {
   const k = cur[lbIdx], my = ++lbTok; if (!k) return closeLb();
+  if (view.name === 'dji') return showDjiLb(k, my);
+  $('#lbFav').hidden = false; $('#lbAlbum').hidden = false; $('#lbTrash').hidden = false; $('#lbQual').hidden = true;
   const f = files.get(k), m = index.items[k];
   $('#lbCount').textContent = lbIdx + 1 + ' / ' + cur.length;
   $('#info').textContent = k + ' · ' + fmtSize(f.s) + (m ? ' · ' + new Date(m.t).toLocaleString('en-GB') : '');
@@ -1487,9 +1502,10 @@ async function showLb() {
     stage.replaceChildren(el, h('button', { class: 'nav l', text: '‹', onclick: () => step(-1) }), h('button', { class: 'nav r', text: '›', onclick: () => step(1) }));
   } catch (e) { stage.replaceChildren(h('div', { class: 'msg', text: e.message })); }
 }
-function step(d) { const n = lbIdx + d; if (n >= 0 && n < cur.length) { lbIdx = n; showLb(); } }
+function step(d) { const n = lbIdx + d; if (n >= 0 && n < cur.length) { lbIdx = n; djiPlayFull = false; djiPlayTime = 0; showLb(); } }
 $('#lbClose').onclick = closeLb;
 $('#lbFav').onclick = async () => {
+  if (view.name === 'dji') return;
   const k = cur[lbIdx]; if (!k) return;
   const favOn = !state.fav[k];
   if (!(await whenWritable())) return;
@@ -1498,14 +1514,27 @@ $('#lbFav').onclick = async () => {
   saveState(); showLb();
 };
 $('#lbTrash').onclick = async () => {
+  if (view.name === 'dji') return;
   const k = cur[lbIdx]; if (!k) return;
   const restore = !!state.trash[k];
   if (!(await whenWritable())) return;
   if (restore) { delete state.trash[k]; noteOp({ op: 'trashDel', keys: [k] }); toast('Restored'); } else { const ts = Date.now(); state.trash[k] = ts; noteOp({ op: 'trashAdd', keys: [k], ts }); toast('Moved to Trash'); }
   saveState(); closeLb(); render();
 };
-$('#lbAlbum').onclick = async () => { const k = cur[lbIdx]; if (!k) return; if (await addToAlbum([k])) saveState(); };
-$('#lbDl').onclick = async () => { try { location.href = await signUrl(cur[lbIdx], 'GET', true); } catch (e) { toast(e.message); } };
+$('#lbAlbum').onclick = async () => { if (view.name === 'dji') return; const k = cur[lbIdx]; if (!k) return; if (await addToAlbum([k])) saveState(); };
+$('#lbQual').onclick = () => {
+  if (view.name !== 'dji') return;
+  const v = $('#stage video');
+  djiPlayTime = v && isFinite(v.currentTime) ? v.currentTime : 0;
+  djiPlayFull = !djiPlayFull;
+  showLb();
+};
+$('#lbDl').onclick = async () => {
+  try {
+    const k = cur[lbIdx]; if (!k) return;
+    location.href = view.name === 'dji' ? await djiSignUrl(k, true) : await signUrl(k, 'GET', true);
+  } catch (e) { toast(e.message); }
+};
 document.addEventListener('keydown', (e) => { if ($('#lb').hidden) return; if (e.key === 'Escape') closeLb(); if (e.key === 'ArrowLeft') step(-1); if (e.key === 'ArrowRight') step(1); });
 let tx = null;
 $('#stage').addEventListener('touchstart', (e) => { tx = e.touches[0].clientX; }, { passive: true });
@@ -1566,6 +1595,7 @@ async function indexFile(k, blob) {
 
 let scanning = false, stopScan = false;
 async function scan() {
+  if (view.name === 'dji') return;
   if (scanning) return;
   if (!(await whenWritable())) return;
   scanning = true; stopScan = false; $('#menu').hidden = true;
@@ -1628,6 +1658,7 @@ async function shrinkVideo(file, mode, onp) {
   } finally { try { input.dispose && input.dispose(); } catch (e) {} }
 }
 async function uploadFiles(list) {
+  if (view.name === 'dji') return toast('The DJI tab is read-only');
   const arr = [...list].filter((f) => isMedia(f.name)); if (!arr.length) return toast('No photos or videos selected');
   if (!(await whenWritable())) return;
   let n = 0, bad = 0;
@@ -1658,6 +1689,291 @@ async function uploadFiles(list) {
   }
   try { await saveJson('_index/index.json', index); } catch (e) { toast(e.message); }
   render(); toast(bad ? 'Uploaded ' + (arr.length - bad) + ', failed ' + bad : 'Uploaded ' + arr.length);
+}
+
+// ====== DJI tab (read-only dji-test bucket) ======
+const DJI_JUNK = /(^|\/)(\.ds_store|thumbs\.db|desktop\.ini)$/i;
+const DJI_SIDE = /\.(aac|srt)$/i;
+const LRF_RE = /\.lrf$/i;
+let djiFiles = new Map();
+let djiItems = [];
+let djiLoaded = false, djiLoading = false, djiError = '', djiGen = 0;
+let djiFolder = '';
+let djiPlayFull = false, djiPlayTime = 0;
+const djiUrlCache = new Map();
+let djiSignQueue = [], djiSignTimer = null;
+const djiObserver = new IntersectionObserver((entries) => {
+  for (const en of entries) {
+    if (!en.isIntersecting) continue;
+    const el = en.target; djiObserver.unobserve(el);
+    loadDjiThumb(el);
+  }
+}, { rootMargin: '600px' });
+
+function djiBaseName(k) { const i = k.lastIndexOf('/'); return i < 0 ? k : k.slice(i + 1); }
+function djiFolderOf(k) { const i = k.lastIndexOf('/'); return i < 0 ? '' : k.slice(0, i); }
+function djiStem(k) {
+  const base = djiBaseName(k);
+  const i = base.lastIndexOf('.');
+  return (djiFolderOf(k) + '/' + (i < 0 ? base : base.slice(0, i))).toLowerCase();
+}
+function isDjiJunk(k) {
+  if (typeof k !== 'string' || !k || k.endsWith('/')) return true;
+  const name = djiBaseName(k);
+  if (!name || name.startsWith('._') || DJI_JUNK.test(k) || DJI_JUNK.test(name)) return true;
+  return false;
+}
+function djiCaptureTime(f) {
+  const name = djiBaseName(f.k || '');
+  const m = name.match(/DJI_(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})/i);
+  if (m) {
+    const t = new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]).getTime();
+    if (!isNaN(t)) return t;
+  }
+  const named = dateFromName(f.k || '');
+  if (named) return named;
+  const mod = Date.parse(f.m);
+  return isFinite(mod) ? mod : 0;
+}
+function buildDjiItems(list) {
+  const files = new Map();
+  const lrfByStem = new Map();
+  for (const f of list) {
+    if (!f || typeof f.k !== 'string' || isDjiJunk(f.k)) continue;
+    const rec = { k: f.k, s: Number(f.s) || 0, m: f.m || '' };
+    files.set(f.k, rec);
+    if (LRF_RE.test(f.k)) lrfByStem.set(djiStem(f.k), rec);
+  }
+  const items = [];
+  const usedLrf = new Set();
+  for (const f of files.values()) {
+    if (DJI_SIDE.test(f.k) || LRF_RE.test(f.k)) continue;
+    if (!IMG_RE.test(f.k) && !VID_RE.test(f.k)) continue;
+    const video = VID_RE.test(f.k);
+    const lrf = video ? lrfByStem.get(djiStem(f.k)) : null;
+    if (lrf) usedLrf.add(djiStem(lrf.k));
+    items.push({
+      k: f.k, s: f.s, m: f.m, t: djiCaptureTime(f), folder: djiFolderOf(f.k),
+      video, lrf: lrf ? lrf.k : null, lrfSize: lrf ? lrf.s : 0,
+    });
+  }
+  for (const f of files.values()) {
+    if (!LRF_RE.test(f.k) || usedLrf.has(djiStem(f.k))) continue;
+    items.push({
+      k: f.k, s: f.s, m: f.m, t: djiCaptureTime(f), folder: djiFolderOf(f.k),
+      video: true, lrf: null, lrfSize: 0, previewOnly: true,
+    });
+  }
+  return { files, items };
+}
+function djiItem(k) { return djiItems.find((it) => it.k === k) || null; }
+function djiSignUrl(key, download = false) {
+  const ck = key + (download ? '|dl' : '');
+  if (!download) { const c = djiUrlCache.get(ck); if (c && c.exp > Date.now()) return Promise.resolve(c.url); }
+  return new Promise((resolve, reject) => {
+    djiSignQueue.push({ key, download, ck, resolve, reject });
+    if (!djiSignTimer) djiSignTimer = setTimeout(flushDjiSign, 50);
+  });
+}
+async function flushDjiSign() {
+  djiSignTimer = null;
+  const batch = djiSignQueue.splice(0, 50);
+  if (djiSignQueue.length) djiSignTimer = setTimeout(flushDjiSign, 5);
+  if (!batch.length) return;
+  try {
+    const r = await api('/sign', { method: 'POST', body: JSON.stringify({ bucket: 'dji', items: batch.map((b) => ({ key: b.key, method: 'GET', download: b.download })), expires: 3600 }) });
+    batch.forEach((b, i) => {
+      const it = r.items[i];
+      if (it && it.url) {
+        if (!b.download) djiUrlCache.set(b.ck, { url: it.url, exp: Date.now() + 3300e3 });
+        b.resolve(it.url);
+      } else b.reject(new Error((it && it.error) || 'sign failed'));
+    });
+  } catch (e) { batch.forEach((b) => b.reject(e)); }
+}
+async function loadDji(force) {
+  if (djiLoading && !force) return;
+  const gen = ++djiGen;
+  djiLoading = true;
+  djiError = '';
+  if (view.name === 'dji') setStatus(djiLoaded ? 'Updating…' : 'Loading DJI…');
+  try {
+    const out = [];
+    let tok = null;
+    for (;;) {
+      let q = '?bucket=dji';
+      if (tok) q += '&token=' + encodeURIComponent(tok);
+      const r = await api('/list' + q);
+      if (gen !== djiGen) return;
+      for (const f of r.items || []) {
+        if (f && typeof f.k === 'string') out.push({ k: f.k, s: Number(f.s) || 0, m: f.m || '' });
+      }
+      tok = r.next || null;
+      if (view.name === 'dji') setStatus('Loading DJI… ' + out.length);
+      if (!tok) break;
+    }
+    if (gen !== djiGen) return;
+    const built = buildDjiItems(out);
+    djiFiles = built.files;
+    djiItems = built.items;
+    djiLoaded = true;
+  } catch (e) {
+    if (gen !== djiGen) return;
+    if (!djiLoaded) djiError = e.message;
+    else toast(e.message);
+  } finally {
+    if (gen === djiGen) djiLoading = false;
+  }
+  if (gen === djiGen && view.name === 'dji') render();
+}
+function djiSorter(a, b) {
+  if (sortMode === 'old') return a.t - b.t || nameCollator.compare(a.k, b.k);
+  if (sortMode === 'big') return (b.s || 0) - (a.s || 0);
+  if (sortMode === 'small') return (a.s || 0) - (b.s || 0);
+  if (sortMode === 'name') return nameCollator.compare(djiBaseName(a.k), djiBaseName(b.k));
+  return b.t - a.t || nameCollator.compare(a.k, b.k);
+}
+function djiVisibleItems() {
+  let items = djiItems.slice();
+  if (djiFolder === '__root') items = items.filter((it) => !it.folder);
+  else if (djiFolder) items = items.filter((it) => it.folder === djiFolder);
+  items.sort(djiSorter);
+  return items;
+}
+function djiFolders() {
+  const names = [...new Set(djiItems.map((it) => it.folder).filter(Boolean))].sort(nameCollator.compare);
+  const hasRoot = djiItems.some((it) => !it.folder);
+  return { names, hasRoot };
+}
+function loadDjiThumb(el) {
+  if (!el || el.dataset.got) return;
+  el.dataset.got = '1';
+  if (el.tagName === 'IMG') {
+    djiSignUrl(el.dataset.k).then((u) => { el.src = u; }).catch(() => {});
+    return;
+  }
+  if (el.tagName === 'VIDEO' && el.dataset.lrf) {
+    djiSignUrl(el.dataset.lrf).then((u) => {
+      el.src = u;
+      el.addEventListener('loadeddata', () => { try { el.currentTime = Math.min(0.1, (el.duration || 1) / 4); } catch (e) {} }, { once: true });
+    }).catch(() => {});
+  }
+}
+function djiTile(it) {
+  const t = h('div', { class: 'tile', 'data-k': it.k });
+  if (!it.video) {
+    const img = h('img', { alt: '', draggable: 'false' });
+    img.dataset.k = it.k;
+    img.addEventListener('error', () => { img.replaceWith(h('div', { class: 'ph', text: djiBaseName(it.k) })); });
+    t.append(img);
+    djiObserver.observe(img);
+  } else if (it.lrf) {
+    const vid = h('video', { muted: '', playsinline: '', preload: 'metadata' });
+    vid.muted = true;
+    vid.dataset.lrf = it.lrf;
+    vid.addEventListener('error', () => { vid.replaceWith(h('div', { class: 'ph', text: '▶ ' + djiBaseName(it.k) })); });
+    t.append(vid);
+    djiObserver.observe(vid);
+  } else {
+    t.append(h('div', { class: 'ph', text: '▶ ' + djiBaseName(it.k) }));
+  }
+  if (it.video) t.append(h('span', { class: 'vid', text: '▶' }));
+  if (djiFolder === '' && it.folder) t.append(h('span', { class: 'fold', text: it.folder }));
+  t.append(h('span', { class: 'meta', text: fmtSize(it.s) }));
+  t.addEventListener('click', () => openLb(cur.indexOf(it.k)));
+  return t;
+}
+function renderDji(main) {
+  djiObserver.disconnect();
+  if (!djiLoaded && !djiLoading && !djiError) loadDji(false);
+  const items = djiVisibleItems();
+  cur = items.map((it) => it.k);
+  if (djiError && !djiLoaded) setStatus('Error: ' + djiError);
+  else if (!djiLoaded) setStatus('Loading DJI…');
+  else setStatus(items.length.toLocaleString() + (items.length === 1 ? ' item' : ' items') + (djiLoading ? ' · Updating…' : ''));
+
+  const folders = djiFolders();
+  if (folders.names.length || folders.hasRoot) {
+    const bar = h('div', { class: 'dji-bar' });
+    const add = (id, label) => bar.append(h('button', { class: 'ibtn' + (djiFolder === id ? ' on' : ''), text: label, onclick: () => { djiFolder = id; render(); } }));
+    add('', 'All');
+    if (folders.hasRoot && folders.names.length) add('__root', 'Root');
+    for (const name of folders.names) add(name, name);
+    bar.append(h('button', { class: 'ibtn', text: 'Refresh', onclick: () => loadDji(true) }));
+    main.append(bar);
+  } else if (djiLoaded) {
+    main.append(h('div', { class: 'dji-bar' }, h('button', { class: 'ibtn', text: 'Refresh', onclick: () => loadDji(true) })));
+  }
+
+  if (!djiLoaded && !items.length) {
+    if (djiError) main.append(h('div', { class: 'empty', text: 'Could not load the DJI list. Use Refresh.' }));
+    return;
+  }
+  if (!items.length) {
+    main.append(h('div', { class: 'empty', text: djiFolder ? 'Nothing in this folder.' : 'No DJI photos or videos yet.' }));
+    return;
+  }
+
+  const byDate = sortMode === 'new' || sortMode === 'old';
+  if (!byDate) {
+    main.append(h('div', { class: 'sec', text: SORTS[sortMode] }));
+    const grid = h('div', { class: 'grid' });
+    for (const it of items) grid.append(djiTile(it));
+    main.append(grid);
+    return;
+  }
+  let last = null, grid = null;
+  for (const it of items) {
+    const dk = dayKey(it.t);
+    if (dk !== last) {
+      last = dk;
+      main.append(h('div', { class: 'sec', text: fmtDay(it.t) }));
+      grid = h('div', { class: 'grid' });
+      main.append(grid);
+    }
+    grid.append(djiTile(it));
+  }
+}
+async function showDjiLb(k, my) {
+  const it = djiItem(k);
+  $('#lbFav').hidden = true; $('#lbAlbum').hidden = true; $('#lbTrash').hidden = true;
+  $('#lbCount').textContent = lbIdx + 1 + ' / ' + cur.length;
+  if (!it) {
+    $('#lbQual').hidden = true;
+    $('#info').textContent = k;
+    $('#stage').replaceChildren(h('div', { class: 'msg', text: 'This file is no longer in the DJI list.' }));
+    return;
+  }
+  const useLrf = !!(it.video && it.lrf && !djiPlayFull);
+  $('#lbQual').hidden = !(it.video && it.lrf);
+  $('#lbQual').textContent = djiPlayFull ? 'Preview' : 'Full quality';
+  const bits = [it.k, fmtSize(it.s), new Date(it.t).toLocaleString('en-GB')];
+  if (it.folder) bits.push(it.folder);
+  if (it.video && it.lrf) bits.push(useLrf ? 'preview' : 'full quality');
+  $('#info').textContent = bits.join(' · ');
+  const stage = $('#stage'); stage.replaceChildren(h('div', { class: 'msg', text: 'Loading…' }));
+  try {
+    const playKey = useLrf ? it.lrf : it.k;
+    const url = await djiSignUrl(playKey); if (my !== lbTok) return;
+    let el;
+    if (it.video) {
+      el = h('video', { src: url, controls: '', playsinline: '', autoplay: '' });
+      const resume = djiPlayTime;
+      djiPlayTime = 0;
+      el.addEventListener('loadedmetadata', () => { if (resume) try { el.currentTime = resume; } catch (e) {} });
+      el.addEventListener('error', () => {
+        if (my !== lbTok) return;
+        if (useLrf) { djiPlayFull = true; showLb(); return; }
+        stage.replaceChildren(h('div', { class: 'msg', text: "This browser can't play this video. Use Download." }));
+      });
+    } else {
+      let src = url;
+      if (/\.hei[cf]$/i.test(it.k)) { try { const r = await fetch(url); src = URL.createObjectURL(await heicToJpeg(await r.blob(), 0.9)); } catch (e) { src = url; } if (my !== lbTok) return; }
+      el = h('img', { src, alt: '' });
+      el.addEventListener('error', () => { if (my === lbTok) stage.replaceChildren(h('div', { class: 'msg', text: "This browser can't show this file type. Use Download." })); });
+    }
+    stage.replaceChildren(el, h('button', { class: 'nav l', text: '‹', onclick: () => step(-1) }), h('button', { class: 'nav r', text: '›', onclick: () => step(1) }));
+  } catch (e) { stage.replaceChildren(h('div', { class: 'msg', text: e.message })); }
 }
 
 // ====== software backups (separate from the photo library) ======
@@ -1888,8 +2204,8 @@ async function uploadSoftware(list) {
 }
 
 // ====== buttons ======
-$('#bSelect').onclick = () => setSelecting(!selecting);
-$('#bUpload').onclick = () => (view.name === 'software' ? $('#softFile') : $('#file')).click();
+$('#bSelect').onclick = () => { if (view.name === 'dji') return; setSelecting(!selecting); };
+$('#bUpload').onclick = () => { if (view.name === 'dji') return; (view.name === 'software' ? $('#softFile') : $('#file')).click(); };
 { const ss = $('#sizeSel'); ss.value = sizeMode; ss.onchange = () => { sizeMode = ss.value; try { localStorage.setItem('photos_size', sizeMode); } catch (e) {} toast(sizeMode === 'orig' ? 'Uploads: original size' : sizeMode === 'med' ? 'Uploads: photos 2048 px, videos 1080p' : 'Uploads: photos 1024 px, videos 720p'); }; }
 $('#file').onchange = (e) => { uploadFiles(e.target.files); e.target.value = ''; };
 $('#softFile').onchange = (e) => { const picked = [...e.target.files]; e.target.value = ''; uploadSoftware(picked); };
@@ -1902,10 +2218,17 @@ $('#mRefresh').onclick = () => {
     if (softUploading) return toast('Wait until the upload finishes');
     softLoaded = false; softError = ''; loadSoftware(); return;
   }
+  if (view.name === 'dji') { loadDji(true); return; }
   start();
 };
 $('#mOut').onclick = logout;
-$('#tabs').addEventListener('click', (e) => { const b = e.target.closest('.tab'); if (!b) return; view = { name: b.dataset.v }; setSelecting(false); render(); refreshState(b.dataset.v === 'trash'); });
+$('#tabs').addEventListener('click', (e) => {
+  const b = e.target.closest('.tab'); if (!b) return;
+  view = { name: b.dataset.v }; setSelecting(false);
+  if (b.dataset.v === 'dji') loadDji(true);
+  render();
+  refreshState(b.dataset.v === 'trash');
+});
 document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshState(true); });
 window.addEventListener('focus', () => refreshState(true));
 window.addEventListener('pageshow', () => refreshState(true));
