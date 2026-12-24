@@ -112,12 +112,12 @@ main{padding:0 0 calc(90px + var(--safe-b))}
       <button class="ibtn" id="bMenu" aria-label="More">⋯</button>
     </div>
     <div class="tabs" id="tabs">
+      <button class="tab" data-v="dji">DJI</button>
       <button class="tab" data-v="photos">Photos</button>
       <button class="tab" data-v="hq">High Quality</button>
       <button class="tab" data-v="fav">Favourites</button>
       <button class="tab" data-v="albums">Albums</button>
       <button class="tab" data-v="trash">Trash</button>
-      <button class="tab" data-v="dji">DJI</button>
       <button class="tab" data-v="software">Software</button>
     </div>
     <div id="menu" hidden>
@@ -255,7 +255,7 @@ async function saveJson(key, obj, epoch) {
 let files = new Map();                 // key -> {k, s, m}
 let index = { v: 1, items: {} };       // key -> {t, s, v, th}
 let state = { trash: {}, fav: {}, albums: {} };
-let view = { name: 'photos', album: null };
+let view = { name: 'dji', album: null };
 let cur = [];                          // keys in the order shown (for the viewer)
 let selecting = false;
 let selAnchor = null;                 // key of the last normal click; shift-click selects from here
@@ -396,10 +396,11 @@ $('#lf').addEventListener('submit', async (e) => {
     const j = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(r.status === 401 ? 'Wrong password' : j.error || 'Could not reach the server');
     token = j.token; store.set('photos_token', token); $('#pw').value = '';
+    view = { name: 'dji', album: null };
     start();
   } catch (err) { $('#err').textContent = err.message; }
 });
-function logout() { store.del('photos_token'); token = null; $('#app').hidden = true; $('#lb').hidden = true; $('#login').hidden = false; }
+function logout() { store.del('photos_token'); token = null; view = { name: 'dji', album: null }; $('#app').hidden = true; $('#lb').hidden = true; $('#login').hidden = false; }
 
 // ====== loading ======
 // Writes wait until index.json and state.json have been read from B2. Until then the
