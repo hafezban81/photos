@@ -7,7 +7,7 @@
 <link rel="apple-touch-icon" href="apple-touch-icon.png?v=1">
 <meta name="apple-mobile-web-app-title" content="PhotosApp">
 <title>Photos</title>
-<!-- site-ver 2026-12-24.3: Cache DJI video thumbnails as JPEGs from LRF cover art -->
+<!-- site-ver 2026-12-25.1: DJI video thumbnails from LRF or MP4 cover art, with a frame fallback -->
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='22' fill='%231a73e8'/%3E%3Ccircle cx='50' cy='50' r='22' fill='none' stroke='white' stroke-width='9'/%3E%3C/svg%3E">
 <style>
 :root{--bg:#f6f7f9;--panel:#ffffff;--line:#dde1e7;--text:#1f2328;--mute:#5f6772;--accent:#1a73e8;--danger:#d93025;--tile:#e9ecf1;--hover:#eef0f4;--safe-b:env(safe-area-inset-bottom,0px);--safe-t:env(safe-area-inset-top,0px)}
@@ -154,7 +154,7 @@ main{padding:0 0 calc(90px + var(--safe-b))}
 // ====== settings ======
 // Address of your Cloudflare Worker (see README). Change if you move the Worker to a different address.
 const API = 'https://photos-api.snaplog.online';
-const SITE_VER = '2026-12-24.3';
+const SITE_VER = '2026-12-25.1';
 const SOFT_PREFIX = 'Software/';
 
 const IMG_RE = /\.(jpe?g|png|gif|webp|heic|heif|avif|bmp|tiff?)$/i;
@@ -1713,6 +1713,8 @@ const DJI_THUMB_CONC = 4;
 const DJI_LRF_TAIL = 1258291;
 const DJI_LRF_TAIL_RETRY = 3670016;
 const DJI_THUMB_PREFIX = '_thumbs/_dji/';
+const DJI_MP4_TAIL_RETRY = 2097152;
+const DJI_FRAME_TIMEOUT = 8000;
 let djiThumbDb, djiThumbRunning = 0;
 const djiThumbQ = [], djiThumbUrls = new Map(), djiThumbJobs = new Map();
 
@@ -2024,6 +2026,10 @@ async function djiFetchLrfTail(lrf, lrfSize, tailBytes) {
   else headers.Range = 'bytes=-' + tailBytes;
   const r = await fetch(url, { headers });
   if (!(r.ok || r.status === 206)) throw new Error('lrf ' + r.status);
+  if (r.status === 200 && size > tailBytes) {
+    try { if (r.body) await r.body.cancel(); } catch (e) {}
+    throw new Error('range ignored');
+  }
   return { start, buf: new Uint8Array(await r.arrayBuffer()) };
 }
 async function djiJpegToThumbBlob(jpeg) {
@@ -2042,16 +2048,74 @@ async function djiUploadSharedThumb(key, blob) {
     if (!r.ok) return;
   } catch (e) {}
 }
+async function djiExtractCovrThumb(key, size, retryBytes) {
+  if (!key) return null;
+  try {
+    const first = await djiFetchLrfTail(key, size, DJI_LRF_TAIL);
+    let jpeg = extractDjiCovrJpeg(first.buf);
+    if (!jpeg && first.start > 0) {
+      const retry = await djiFetchLrfTail(key, size, retryBytes || DJI_LRF_TAIL_RETRY);
+      jpeg = extractDjiCovrJpeg(retry.buf);
+    }
+    if (!jpeg || !djiIsJpeg(jpeg, 0, jpeg.length)) return null;
+    return djiJpegToThumbBlob(jpeg);
+  } catch (e) { return null; }
+}
 async function djiExtractLrfThumb(it) {
   if (!it.lrf) return null;
-  const first = await djiFetchLrfTail(it.lrf, it.lrfSize, DJI_LRF_TAIL);
-  let jpeg = extractDjiCovrJpeg(first.buf);
-  if (!jpeg && first.start > 0) {
-    const retry = await djiFetchLrfTail(it.lrf, it.lrfSize, DJI_LRF_TAIL_RETRY);
-    jpeg = extractDjiCovrJpeg(retry.buf);
+  return djiExtractCovrThumb(it.lrf, it.lrfSize, DJI_LRF_TAIL_RETRY);
+}
+async function djiCaptureVideoFrameThumb(it) {
+  if (!it || !it.k) return null;
+  let url;
+  try { url = await djiSignUrl(it.k); } catch (e) { return null; }
+  return new Promise((resolve) => {
+    const v = document.createElement('video');
+    let settled = false;
+    const finish = (blob) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(to);
+      try { v.pause(); } catch (e) {}
+      v.removeAttribute('src');
+      try { v.load(); } catch (e) {}
+      if (v.parentNode) v.parentNode.removeChild(v);
+      resolve(blob && blob.size ? blob : null);
+    };
+    const to = setTimeout(() => finish(null), DJI_FRAME_TIMEOUT);
+    v.muted = true;
+    v.playsInline = true;
+    v.preload = 'metadata';
+    v.crossOrigin = 'anonymous';
+    v.setAttribute('playsinline', '');
+    v.style.cssText = 'position:fixed;left:-9999px;top:0;width:1px;height:1px;opacity:0;pointer-events:none';
+    v.onerror = () => finish(null);
+    v.onloadedmetadata = () => {
+      try {
+        const dur = Number(v.duration);
+        v.currentTime = isFinite(dur) && dur > 0 ? Math.min(0.1, Math.max(0, dur - 0.05)) : 0.1;
+      } catch (e) { finish(null); }
+    };
+    v.onseeked = async () => {
+      try {
+        if (!v.videoWidth || !v.videoHeight) { finish(null); return; }
+        const canvas = drawScaled(v, v.videoWidth, v.videoHeight);
+        const blob = await new Promise((res) => canvas.toBlob(res, 'image/jpeg', 0.8));
+        finish(blob);
+      } catch (e) { finish(null); }
+    };
+    document.body.append(v);
+    v.src = url;
+  });
+}
+async function djiExtractVideoThumb(it) {
+  if (it.lrf) {
+    const fromLrf = await djiExtractLrfThumb(it);
+    if (fromLrf) return fromLrf;
   }
-  if (!jpeg || !djiIsJpeg(jpeg, 0, jpeg.length)) return null;
-  return djiJpegToThumbBlob(jpeg);
+  const fromMp4 = await djiExtractCovrThumb(it.k, it.s, DJI_MP4_TAIL_RETRY);
+  if (fromMp4) return fromMp4;
+  return djiCaptureVideoFrameThumb(it);
 }
 async function resolveDjiVideoThumb(it) {
   const key = djiThumbKey(it);
@@ -2065,8 +2129,7 @@ async function resolveDjiVideoThumb(it) {
       if (blob && blob.size) { await idbPutDjiThumb(key, blob); return blob; }
     }
   } catch (e) {}
-  if (!it.lrf) return null;
-  const blob = await djiExtractLrfThumb(it);
+  const blob = await djiExtractVideoThumb(it);
   if (!blob) return null;
   await idbPutDjiThumb(key, blob);
   djiUploadSharedThumb(shared, blob);
@@ -2107,18 +2170,18 @@ function djiTile(it) {
     img.addEventListener('error', () => { img.replaceWith(h('div', { class: 'ph', text: djiBaseName(it.k) })); });
     t.append(img);
     djiObserver.observe(img);
-  } else if (it.lrf) {
+  } else {
     const img = h('img', { alt: '', draggable: 'false' });
     img.dataset.k = it.k;
     img.dataset.s = String(it.s);
-    img.dataset.lrf = it.lrf;
-    img.dataset.lrfSize = String(it.lrfSize || 0);
+    if (it.lrf) {
+      img.dataset.lrf = it.lrf;
+      img.dataset.lrfSize = String(it.lrfSize || 0);
+    }
     img.dataset.video = '1';
     img.addEventListener('error', () => { djiThumbFallback(img, '▶ ' + djiBaseName(it.k)); });
     t.append(img);
     djiObserver.observe(img);
-  } else {
-    t.append(h('div', { class: 'ph', text: '▶ ' + djiBaseName(it.k) }));
   }
   if (it.video) t.append(h('span', { class: 'vid', text: '▶' }));
   if (djiFolder === '' && it.folder) t.append(h('span', { class: 'fold', text: it.folder }));
